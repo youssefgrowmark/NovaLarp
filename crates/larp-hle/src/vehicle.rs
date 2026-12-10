@@ -88,7 +88,9 @@ const GLOBAL_COMP_REGISTRY: usize = 0x0abb_f3b0;
 const GLOBAL_COMP_REG_STRIDE: usize = 0x238;
 const VEH_SEAT_COMP_SLOT_OFF: usize = 0x77;
 
-/// The image, once it is known to be build 1.0.2.1 and a feature is on (0: off).
+/// The image, once it is known to be build 1.0.2.1 and a feature is on, here
+/// or one that reads the player's state through this module ([`know_image`],
+/// `crate::fov`) (0: off). Each vehicle control is still gated by its own switch.
 static BASE: AtomicUsize = AtomicUsize::new(0);
 static AC_AFTER: AtomicUsize = AtomicUsize::new(0);
 static AC_HOOKED: AtomicBool = AtomicBool::new(false);
@@ -354,6 +356,23 @@ fn in_play(base: usize) -> bool {
             && *((base + SYS_PAUSE) as *const u8) == 0
             && ((base + LOCAL_PLAYER) as *const u64).read_unaligned() != 0
     }
+}
+
+/// The title is in play ([`in_play`]); `false` before the image is known.
+pub fn playing() -> bool {
+    let base = BASE.load(Ordering::Acquire);
+    base != 0 && in_play(base)
+}
+
+/// Makes the image known to [`seat`], [`playing`] and
+/// [`is_cinematic_camera_active`] for a feature outside this module (the
+/// field of view, `crate::fov`) when no vehicle control is on. Turns no
+/// vehicle control on.
+///
+/// # Safety
+/// `base` is the mapped image of build 1.0.2.1 (its hash checked by the caller).
+pub unsafe fn know_image(base: usize) {
+    BASE.store(base, Ordering::Release);
 }
 
 /// Where the local player sits: none on foot, out of play, or when neither
