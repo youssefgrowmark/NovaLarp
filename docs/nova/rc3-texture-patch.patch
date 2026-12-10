@@ -1,0 +1,243 @@
+--- a/crates/larp-game/src/settings.rs
++++ b/crates/larp-game/src/settings.rs
+@@ -108,7 +108,8 @@
+             Target::Reflex => Some("on"),
+             Target::FrameGeneration => Some("off"),
+             Target::FrameGenerator => Some("DLSS where the card has it, else FSR"),
+-            Target::TextureDetail => Some("full"),
++            // `larp_gpu::cardmem::drop_for_card`: 2 levels down under 7 GB, 1 under 9 GB, else full.
++            Target::TextureDetail => Some("by the card's memory"),
+             Target::NvapiCvv => Some("off"),
+             Target::Language => Some("auto"),
+             Target::FirstPerson => Some("off"),
+--- a/crates/larp-gpu/src/cardmem.rs
++++ b/crates/larp-gpu/src/cardmem.rs
+@@ -193,16 +193,30 @@
+ /// (`apps/larp` `hooks.rs` `stream_band`); the title then drops the
+ /// levels through its own jobs and sets its own views. Textures loaded
+ /// whole with their resource have no bands and keep every level.
+-static TEXTURE_DROP: AtomicU64 = AtomicU64::new(0);
++/// [`BY_CARD`] while the player has set none: the card's own memory then
++/// says it ([`drop_for_card`]).
++static TEXTURE_DROP: AtomicU64 = AtomicU64::new(BY_CARD);
++
++/// [`TEXTURE_DROP`] with no level asked for: the card's memory says it.
++const BY_CARD: u64 = u64::MAX;
++
++/// The card's own levels ([`drop_for_card`]) once the adapter's memory is
++/// known; [`BY_CARD`] before.
++static CARD_DROP: AtomicU64 = AtomicU64::new(BY_CARD);
+ 
+ /// Whether the title's band choice is the layer's (`stream_band` placed).
+ static TEXTURE_DROP_PLACED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+ 
+-/// The player's texture detail: `levels` below the title's choice.
+-pub fn ask_texture_drop(levels: u32) {
+-    let levels = levels.min(MOST_TEXTURE_DROP);
+-    if TEXTURE_DROP.swap(u64::from(levels), Relaxed) != u64::from(levels) {
+-        tracing::info!("card memory: streamed textures {levels} levels below the title's choice");
++/// The player's texture detail: `levels` below the title's choice, or
++/// `None` (the setting at default) for the card's own ([`drop_for_card`]).
++pub fn ask_texture_drop(levels: Option<u32>) {
++    let levels = levels.map_or(BY_CARD, |l| u64::from(l.min(MOST_TEXTURE_DROP)));
++    if TEXTURE_DROP.swap(levels, Relaxed) != levels {
++        if levels == BY_CARD {
++            tracing::info!("card memory: streamed textures as the card's memory says (texture detail at default)");
++        } else {
++            tracing::info!("card memory: streamed textures {levels} levels below the title's choice");
++        }
+     }
+ }
+ 
+@@ -210,10 +224,48 @@
+ /// coarsest stays.
+ const MOST_TEXTURE_DROP: u32 = 2;
+ 
++/// The levels below the title's choice for a card of `physical` bytes of its
++/// own with the texture detail at default: two under 7 GB (a 6 GB card),
++/// one under 9 GB (an 8 GB card), none above (`larp_hle` `settings::recommend`
++/// proposes the same, and its bounds are these). On an RTX 4050 Laptop (6 GB)
++/// at full and one level down the card stood over its budget at 15 to 22 fps
++/// median; two levels down, with the stream budget at 3072 MB, it stayed
++/// under it nearly always, at 26 to 30. Drivers report a little under the
++/// nominal size (an 8 GB card as 8031 MB); 0 (no figure): none.
++pub(crate) const fn drop_for_card(physical: u64) -> u32 {
++    const MIB: u64 = 1 << 20;
++    match physical / MIB {
++        0 => 0,
++        1..7000 => 2,
++        7000..9000 => 1,
++        _ => 0,
++    }
++}
++
+ /// The levels below the title's choice; read at every band the title
+-/// chooses.
++/// chooses. At default, the card's own once the host knows its adapter
++/// (none before: no band is chosen before the world loads).
+ pub fn texture_drop() -> u32 {
+-    TEXTURE_DROP.load(Relaxed) as u32
++    let asked = TEXTURE_DROP.load(Relaxed);
++    if asked != BY_CARD {
++        return asked as u32;
++    }
++    let known = CARD_DROP.load(Relaxed);
++    if known != BY_CARD {
++        return known as u32;
++    }
++    let Some(physical) = crate::host::host_if_initialized().map(|h| h.adapter_memory()).filter(|&m| m != 0) else {
++        return 0;
++    };
++    let levels = drop_for_card(physical);
++    if CARD_DROP.swap(u64::from(levels), Relaxed) == BY_CARD {
++        tracing::info!(
++            card_mb = physical >> 20,
++            "card memory: streamed textures {levels} levels below the title's choice (texture detail at default: by the \
++             card's memory; set it in F10 for another)"
++        );
++    }
++    levels
+ }
+ 
+ /// The title's band choice is the layer's: [`ask_texture_drop`] reaches it.
+@@ -358,3 +410,29 @@
+         mb(c[PLACED_SMALL_SAVED]),
+     )
+ }
++
++#[cfg(test)]
++mod tests {
++    use super::drop_for_card;
++
++    const MIB: u64 = 1 << 20;
++
++    /// The texture detail at default follows the card's memory as
++    /// `larp_hle` `settings::recommend` proposes it, by what drivers report.
++    #[test]
++    fn texture_detail_at_default_follows_the_cards_memory() {
++        // No figure: none.
++        assert_eq!(drop_for_card(0), 0);
++        // 4 GB and 6 GB cards (an RTX 4050 Laptop reports 6141 MB): two levels.
++        assert_eq!(drop_for_card(4 << 30), 2);
++        assert_eq!(drop_for_card(6141 * MIB), 2);
++        assert_eq!(drop_for_card(6999 * MIB), 2);
++        // 8 GB cards (reported as 8031 MB and so): one.
++        assert_eq!(drop_for_card(7000 * MIB), 1);
++        assert_eq!(drop_for_card(8031 * MIB), 1);
++        // 10 GB and up: the title's own levels.
++        assert_eq!(drop_for_card(9000 * MIB), 0);
++        assert_eq!(drop_for_card(12 << 30), 0);
++        assert_eq!(drop_for_card(24 << 30), 0);
++    }
++}
+--- a/crates/larp-gpu/src/pager.rs
++++ b/crates/larp-gpu/src/pager.rs
+@@ -176,6 +176,18 @@
+ /// streams past what the card can hold beside the title's other memory
+ /// and the layer's own heaps; a third leaves that memory its room while
+ /// staying near the 2500 MB the setup guide recommends there.
++///
++/// Never under [`AUTO_STREAM_FLOOR`]: a third of a 6 GB card (a budget of
++/// 5153 MB: 1717 MB) is under what the title's streaming needs, and the
++/// title then asks for the refused loads again every frame. On an RTX 4050
++/// Laptop (6 GB, 16 GB of RAM, Series S), runs at 2000 to 2816 MB peaked at
++/// 7 to 129 million refusals a minute, most of them at a median of 15 to 22
++/// fps with the card over its budget; two runs at 3072 MB with the texture
++/// detail two levels down had none (30 and 26 fps median). The card's memory
++/// is kept by the texture detail (`crate::cardmem` `texture_drop`, two levels
++/// down by default on such a card), not by starving the pool: the streamed
++/// textures are about 640 MB of what the layer holds on the card there, and
++/// the pool's other bytes are mostly in the PC's memory.
+ /// [`lower_budget`] still only ever lowers.
+ fn auto_stream_budget(asked: u64, process_budget: u64, physical: u64) -> u64 {
+     if asked != 0 {
+@@ -184,9 +196,16 @@
+     if physical == 0 || physical >= (10 << 30) {
+         return 0;
+     }
+-    (process_budget.min(physical) / 3) & !0xFFFF
++    let third = process_budget.min(physical) / 3;
++    if third == 0 {
++        return 0;
++    }
++    third.max(AUTO_STREAM_FLOOR) & !0xFFFF
+ }
+ 
++/// The least pool budget [`auto_stream_budget`] takes on a small card.
++pub(crate) const AUTO_STREAM_FLOOR: u64 = 3 << 30;
++
+ /// Where the title's pool budget came from: [`BUDGET_TITLES`] until
+ /// [`lower_budget`] lowers it.
+ static BUDGET_FROM: AtomicU8 = AtomicU8::new(BUDGET_TITLES);
+@@ -1306,9 +1325,15 @@
+         assert_eq!(auto_stream_budget(2000 * MIB, 8 << 30, 8 << 30), 2000 * MIB);
+         assert_eq!(auto_stream_budget(2000 * MIB, 16 << 30, 16 << 30), 2000 * MIB);
+         // No ask: a third of the smaller of process budget and the adapter's
+-        // physical memory, gated on the physical size being under 10 GiB.
+-        assert_eq!(auto_stream_budget(0, 8 << 30, 8 << 30), ((8 << 30) / 3) & !0xFFFF);
+-        assert_eq!(auto_stream_budget(0, 6 << 30, 8 << 30), 2 << 30);
++        // physical memory, gated on the physical size being under 10 GiB,
++        // never under the floor.
++        assert_eq!(auto_stream_budget(0, 9 << 30, 9 << 30), (((9u64 << 30) / 3).max(AUTO_STREAM_FLOOR)) & !0xFFFF);
++        assert_eq!(auto_stream_budget(0, 8 << 30, 8 << 30), AUTO_STREAM_FLOOR);
++        assert_eq!(auto_stream_budget(0, 6 << 30, 8 << 30), AUTO_STREAM_FLOOR);
++        // An RTX 4050 Laptop: 6141 MB of its own, a budget of 5153 MB. A
++        // third (1717 MB) starved the title's streaming; the floor stands.
++        assert_eq!(auto_stream_budget(0, 5153 * MIB, 6141 * MIB), 3072 * MIB);
++        assert_eq!(AUTO_STREAM_FLOOR, 3072 * MIB);
+         // A larger adapter whose process budget currently sits below the
+         // gate (pressure, or a low --card-budget) is not a small card.
+         assert_eq!(auto_stream_budget(0, 8 << 30, 16 << 30), 0);
+--- a/crates/larp-hle/src/settings/recommend.rs
++++ b/crates/larp-hle/src/settings/recommend.rs
+@@ -109,9 +109,17 @@
+ }
+ 
+ /// The stream budget the layer takes when none is set: a third of the card's
+-/// memory (`larp_gpu::pager`), in MiB.
++/// memory, never under 3072 MiB (`larp_gpu::pager` `AUTO_STREAM_FLOOR`), in
++/// MiB.
+ pub const fn auto_stream_mb(vram_mb: u64) -> u64 {
+-    vram_mb / 3
++    let third = vram_mb / 3;
++    if third == 0 {
++        0
++    } else if third < 3072 {
++        3072
++    } else {
++        third
++    }
+ }
+ 
+ /// Where a line's key is kept.
+--- a/crates/larp-hle/src/settings.rs
++++ b/crates/larp-hle/src/settings.rs
+@@ -380,7 +380,7 @@
+         Target::HudPlacement => larp_gpu::hud_layout::ask_placement(value.unwrap_or(0.0)),
+         Target::HudScale => larp_gpu::hud_layout::ask_scale(value.unwrap_or(1.0)),
+         Target::FrameGenerator => larp_gpu::dlssfg::ask_generator(value.map(|v| v as u32)),
+-        Target::TextureDetail => larp_gpu::cardmem::ask_texture_drop(value.unwrap_or(0.0) as u32),
++        Target::TextureDetail => larp_gpu::cardmem::ask_texture_drop(value.map(|v| v as u32)),
+         Target::NvapiCvv => larp_gpu::nvapi::ask(value.is_some_and(|v| v >= 0.5)),
+         Target::FirstPerson => crate::firstperson::set(value == Some(1.0)),
+         Target::Vignette => crate::screenfx::set(crate::screenfx::Effect::Vignette, value == Some(0.0)),
+--- a/docs/environment-variables.md
++++ b/docs/environment-variables.md
+@@ -8,7 +8,7 @@
+ 
+ | Command | Description |
+ |---|---|
+-| `larp.exe run "<game_exe>" --execute [--console series-x\|series-s] [--stream-budget <MB>] [--card-budget <MB>]` | Runs the title (normally invoked via `series-s.cmd` / `series-x.cmd`). `--stream-budget` caps memory for streamed textures and geometry. `--card-budget` caps the GPU memory budget used by the layer at the lower of the requested and system budgets. Each accepts 1 to 1,048,576 MiB and overrides its saved setting. |
++| `larp.exe run "<game_exe>" --execute [--console series-x\|series-s] [--stream-budget <MB>] [--card-budget <MB>]` | Runs the title (normally invoked via `series-s.cmd` / `series-x.cmd`). `--stream-budget` caps memory for streamed textures and geometry (unset: on a card under 10 GB, a third of its memory but never under 3072 MB). `--card-budget` caps the GPU memory budget used by the layer at the lower of the requested and system budgets. Each accepts 1 to 1,048,576 MiB and overrides its saved setting. |
+ | `larp.exe nv-profile` | Shows the current NVIDIA driver shader heap (`0x001ABC0F`) setting for `larp.exe` (no Admin needed). |
+ | `larp.exe nv-profile --mb 2048` *(or `1024`)* | Creates/updates the `"Larp (shader heap)"` NVIDIA driver profile (run from **Administrator** PowerShell/CMD). |
+ | `larp.exe nv-profile --remove` | Removes the `"Larp (shader heap)"` NVIDIA profile (requires Administrator). |
+@@ -69,7 +69,7 @@
+ | `LARP_SHARPENING` | `off`, or `<0..1>` | `off` (`0`) | Sharpening of the upscaled picture: FSR's own under FSR, NVIDIA Image Scaling's under DLSS, none with the title's own upscaler. |
+ | `LARP_FRAME_GENERATION` | `off`, `2x`..`6x` (or `0`..`6`) | `off` | Pictures generated between the title's frames: the numbers map `0` off, `1`/`2` → 2x, `3` → 3x, `4` → 4x, `5` → 5x, `6` → 6x. Needs DLSS, FSR or DittoSR upscaling (and see `LARP_FRAME_GENERATOR` for what generates them). |
+ | `LARP_REFLEX` | `off`, `on`, `boost` | `on` | NVIDIA Reflex low-latency mode: the driver starts each frame's game tick as late as the card can take the frame; `boost` also holds the card at its highest clock. (Distinct from `LARP_REFLEX_SLEEP` below.) |
+-| `LARP_TEXTURE_DETAIL` | `full`, `1 level down`, `2 levels down` (or `0`, `1`, `2`) | `full` (`0`) | Streamed textures one or two levels coarser than the title asks for, at every distance — for a card whose memory fills. |
++| `LARP_TEXTURE_DETAIL` | `full`, `1 level down`, `2 levels down` (or `0`, `1`, `2`) | by the card's memory: `2 levels down` under 7 GB of its own, `1 level down` under 9 GB, else `full` | Streamed textures one or two levels coarser than the title asks for, at every distance — for a card whose memory fills. |
+ | `LARP_HUD_PLACEMENT` | `centered`, `screen edges` | `centered` | Experimental radar placement on native ultrawide output. |
+ | `LARP_HUD_SCALE` | `50%`, `75%`, `100%`, `125%`, `150%` | `100%` | Experimental radar size, anchored at the bottom left. |
+ | `LARP_FRAME_GENERATOR` | `dlss`, `fsr`, `mvfg`, `ditto` (or `1`..`4`, in that order) | unset: DLSS where it can generate, else FSR | What generates the frames between the title's (also the `F10` **Frame generator** row; the variable wins over it): NVIDIA DLSS frame generation, AMD FSR's, MVFG (the layer's own, any card) or DittoSR's. A generator named here is not replaced when it fails: frame generation then stays off for the run. |
