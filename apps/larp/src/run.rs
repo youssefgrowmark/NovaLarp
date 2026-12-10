@@ -265,6 +265,14 @@ pub fn run(
     crate::hooks::stream_band_choice(&hash, image.base());
     crate::hooks::settings(&hash, image.base());
     crate::hooks::first_person(&hash, image.base());
+    // The vignette, film grain and lens flare switches (F10), before the
+    // title runs (LarpCity v1.3.1-rc.3).
+    // SAFETY: the mapped title image; no title thread runs yet.
+    unsafe { larp_hle::screenfx::install(&hash, image.base()) };
+    // The gameplay camera's field of view (F10), before the title runs
+    // (LarpCity v1.3.1-rc.3).
+    // SAFETY: the mapped title image; no title thread runs yet.
+    unsafe { larp_hle::fov::install(&hash, image.base()) };
     crate::hooks::rain_height_range(&hash, image.base());
     // The mouse on the world map (build 1.0.2.1 only), before the title runs.
     // SAFETY: the mapped title image; no title thread runs yet.

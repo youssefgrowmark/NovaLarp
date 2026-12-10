@@ -29,11 +29,13 @@ macro_rules! assert_layout {
 }
 
 pub mod firstperson;
+pub mod fov;
 pub mod graphnodes;
 pub mod hookguard;
 mod host;
 pub mod joinwake;
 pub mod mousehook;
+pub mod screenfx;
 pub mod modules;
 pub mod inputnames;
 mod registry;

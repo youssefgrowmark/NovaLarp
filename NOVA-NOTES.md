@@ -42,6 +42,30 @@ Ported into Nova on 2026-12-10 (not compiled or tested yet):
 - **Starved stream-budget warning** (#4320): `crates/larp-gpu/src/pager.rs`. One WARN line when a
   `stream_budget` set at launch makes the title refuse 10,000+ loads in one report period.
 
+Ported into Nova on 2026-12-10, second pass (graphics; not compiled or tested yet):
+
+- **A new shader is compiled by one worker only** (rc.1, "slow initial loading"):
+  `crates/larp-gpu/src/pipeline/make.rs` `Queue::pop_graphics` / `Pending::stage_keys`. Workers pass
+  over a graphics pipeline whose new shader another worker is compiling (up to 256 deep), so the
+  driver does not compile it twice; upstream measured -14 % compile time on a cold cache. Only the
+  order changes. Test: `graphics_lane_passes_over_a_shader_another_worker_compiles_first`.
+- **F10 picture controls** (rc.3), on the Display tab:
+  - **HDR** section: `hdr`, `hdr_paper_white`, `hdr_peak_nits` (`crates/larp-gpu/src/hdr.rs` is
+    rc.3's: the same functions as before plus `ask_hdr` / `ask_paper_white` / `ask_max_nits`;
+    paper white changes live). At default the rows follow `LARP_HDR`, `LARP_HDR_PAPER_WHITE`,
+    `LARP_HDR_MAX_NITS`, so the Nova launcher's `hdr = on` still turns HDR on.
+  - **Screen effects** section: `vignette`, `film_grain`, `lens_flares` (`crates/larp-hle/src/screenfx.rs`,
+    game build 1.0.2.1 only; grain and flares are marked experimental upstream). Default on, as the
+    title draws them. Nova's own `LARP_NO_AIM_VIGNETTE` / `LARP_NO_LENS_FLARE` patches hook other
+    sites and still work beside them.
+  - **Field of view** section: third/first person, on foot/vehicle, 80-120 degrees
+    (`crates/larp-hle/src/fov.rs`, build 1.0.2.1 only). Default is the title's own.
+  - Wired in `crates/larp-game/src/settings.rs` (rc.3's table without its weather row),
+    `crates/larp-hle/src/settings.rs`, `settings/look.rs`, `crates/larp-hle/src/lib.rs`,
+    `apps/larp/src/run.rs`; their strings added to all 11 `locales/*.json` from rc.3's translations.
+- Left out of rc.3 on purpose: the weather fix row, the "recommended settings" screen, the LOD scale
+  hold.
+
 In rc.3 but not ported (judged not related to the two problems): ray-query site work, a reciprocal
 rounding fix (`rcp_rounded`, a one-step error in `ceil(w * rcp(w / 2))`), opt-in NVIDIA float fast
 paths (`LARP_HOST_FLOAT`), cube-map sampling, buffer heap free-list rework, mods / zip-logs /
