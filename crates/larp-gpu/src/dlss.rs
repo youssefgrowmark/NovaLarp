@@ -1226,6 +1226,59 @@ static NO_EXPOSURE: AtomicU64 = AtomicU64::new(0);
 static QUERIES: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
 /// The last dispatch's render and output size.
 static SIZES: [AtomicU32; 4] = [const { AtomicU32::new(0) }; 4];
+/// For the performance overlay ([`overlay_line`]): the upscaler of the last dispatch (0 none yet,
+/// 1 DLSS, 2 FSR), and when it was ([`overlay_clock_ms`]).
+static OVERLAY_KIND: AtomicU32 = AtomicU32::new(0);
+static OVERLAY_AT_MS: AtomicU64 = AtomicU64::new(0);
+
+/// Milliseconds since the first call, from 1 (0 is "never").
+fn overlay_clock_ms() -> u64 {
+    static START: OnceLock<std::time::Instant> = OnceLock::new();
+    START.get_or_init(std::time::Instant::now).elapsed().as_millis() as u64 + 1
+}
+
+/// What the performance overlay shows of the upscaler (`crate::overlay::perf`, F9): its name, its
+/// mode by the render-to-output ratio ([`perf_quality`]), and the last dispatch's render and output
+/// size. None while nothing was upscaled in the last second (a menu or load drawn without it, the
+/// title's own upscaler), and before the first dispatch.
+pub(crate) fn overlay_line() -> Option<(&'static str, &'static str, [u32; 2], [u32; 2])> {
+    let kind = OVERLAY_KIND.load(Relaxed);
+    let at = OVERLAY_AT_MS.load(Relaxed);
+    if kind == 0 || at == 0 || overlay_clock_ms().saturating_sub(at) > 1000 {
+        return None;
+    }
+    let s: [u32; 4] = std::array::from_fn(|i| SIZES[i].load(Relaxed));
+    if s.contains(&0) {
+        return None;
+    }
+    let fsr = kind == 2;
+    let mode = mode_name(perf_quality(s[0] as f32 / s[2] as f32), fsr);
+    Some((if fsr { "FSR" } else { "DLSS" }, mode, [s[0], s[1]], [s[2], s[3]]))
+}
+
+/// A perf-quality value's mode, as the overlay names it (the full name; `short_mode` its letters).
+fn mode_name(quality: i32, fsr: bool) -> &'static str {
+    match quality {
+        5 if fsr => "Native",
+        5 => "DLAA",
+        2 => "Quality",
+        1 => "Balanced",
+        0 => "Performance",
+        _ => "Ultra Perf",
+    }
+}
+
+/// [`mode_name`] in letters, for the one-line overlay.
+pub(crate) fn short_mode(mode: &str) -> &'static str {
+    match mode {
+        "DLAA" => "DLAA",
+        "Native" => "NAT",
+        "Quality" => "Q",
+        "Balanced" => "B",
+        "Performance" => "P",
+        _ => "UP",
+    }
+}
 /// The jitter passed since the last report: x and y, least and most.
 static JITTER: Mutex<Option<[f32; 4]>> = Mutex::new(None);
 /// Diagnostics: the pre-exposure passed since the last report, least and
@@ -1675,6 +1728,8 @@ pub extern "system" fn dispatch(context: *mut *mut c_void, desc: *const u8) -> u
     for (i, v) in render.iter().chain(&upscale).enumerate() {
         SIZES[i].store(*v, Relaxed);
     }
+    OVERLAY_KIND.store(if ctx.fsr.is_some() { 2 } else { 1 }, Relaxed);
+    OVERLAY_AT_MS.store(overlay_clock_ms(), Relaxed);
     if upscale[0] > 0 && render[0] > 0 {
         crate::mip_bias::set_scale(Some(render[0] as f32 / upscale[0] as f32));
     }
@@ -1888,7 +1943,22 @@ pub extern "system" fn dispatch(context: *mut *mut c_void, desc: *const u8) -> u
 
 #[cfg(test)]
 mod tests {
-    use super::{HISTORY_KEPT, History, history_is_old, parse_negate_jitter, parse_preset};
+    use super::{HISTORY_KEPT, History, history_is_old, mode_name, parse_negate_jitter, parse_preset, perf_quality, short_mode};
+
+    #[test]
+    fn the_overlay_names_the_mode_by_the_render_size() {
+        let mode = |render: f32, output: f32, fsr: bool| mode_name(perf_quality(render / output), fsr);
+        assert_eq!(mode(1280.0, 1920.0, false), "Quality");
+        assert_eq!(mode(1114.0, 1920.0, false), "Balanced");
+        assert_eq!(mode(960.0, 1920.0, false), "Performance");
+        assert_eq!(mode(640.0, 1920.0, false), "Ultra Perf");
+        assert_eq!(mode(1920.0, 1920.0, false), "DLAA");
+        assert_eq!(mode(1920.0, 1920.0, true), "Native");
+        for m in ["DLAA", "Native", "Quality", "Balanced", "Performance", "Ultra Perf"] {
+            assert!(!short_mode(m).is_empty());
+        }
+        assert_eq!(short_mode("Quality"), "Q");
+    }
 
     const NGX_SUCCESS: u32 = 1;
     const NGX_FAIL: u32 = 0xBAD0_0000;

@@ -120,7 +120,9 @@ impl Recorder {
                 title
             },
             counted: lows.is_some(),
-
+            upscaler: crate::dlss::overlay_line().map(|(name, mode, render, _)| {
+                (name, format!("{} {}x{}", crate::dlss::short_mode(mode), render[0], render[1]))
+            }),
             height,
         }
     }
@@ -270,6 +272,7 @@ mod tests {
                 generation: (2, false),
                 screen_fps: 120.0,
                 counted: true,
+                upscaler: Some(("DLSS", "Q 1280x720".to_owned())),
                 height: h,
             };
             let mut canvas = small::paint(&s, h);

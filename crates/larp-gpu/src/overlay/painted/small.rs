@@ -34,6 +34,12 @@ pub(super) fn paint(s: &Snapshot, height: u32) -> Canvas {
             parts.push((format!("{:.0}", s.low1_fps), 600, O_WHITE));
         }
     }
+    // The upscaler while it runs: "DLSS Q 1280x720" (its mode's letters and the size it renders
+    // at before upscaling).
+    if let Some((name, mode_and_size)) = &s.upscaler {
+        parts.push(((*name).to_owned(), 400, O_LABEL));
+        parts.push((mode_and_size.clone(), 600, O_WHITE));
+    }
     let size = 18.0;
     let pad = 14.0;
     let gaps: Vec<f32> = parts
@@ -44,8 +50,7 @@ pub(super) fn paint(s: &Snapshot, height: u32) -> Canvas {
                 0.0
             } else if p.1 == 600
                 && parts[i - 1].1 == 400
-                && parts[i - 1].0 != "FG"
-                && parts[i - 1].0 != "1%"
+                && !matches!(parts[i - 1].0.as_str(), "FG" | "1%" | "DLSS" | "FSR")
             {
                 14.0
             } else {

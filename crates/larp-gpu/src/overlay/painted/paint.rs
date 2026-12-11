@@ -14,6 +14,9 @@ pub(super) struct Snapshot {
     pub(super) screen_fps: f64,
     /// Whether any frame counts yet (until then the figures show "--").
     pub(super) counted: bool,
+    /// The upscaler while it runs: its name and its mode's letters with the render size
+    /// (`crate::dlss::overlay_line`), as "DLSS", "Q 1280x720".
+    pub(super) upscaler: Option<(&'static str, String)>,
     pub(super) height: u32,
 }
 

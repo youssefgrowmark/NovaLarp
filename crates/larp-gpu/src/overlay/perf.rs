@@ -515,6 +515,12 @@ mod sampler {
                     rows.push(line(larp_core::i18n::text(key), "-", Tone::Dim));
                 }
             }
+            // The upscaler while it runs: its mode, the size it renders at and that as a share of
+            // the output's width ("DLSS  Quality 1280x720 67%"; `crate::dlss::overlay_line`).
+            if let Some((name, mode, render, output)) = crate::dlss::overlay_line() {
+                let share = f64::from(render[0]) * 100.0 / f64::from(output[0].max(1));
+                rows.push(line(name, format!("{mode} {}x{} {share:.0}%", render[0], render[1]), Tone::Value));
+            }
             // The card's last second, from the frame line.
             let [busy, copied] =
                 [&BUSY, &COPIED].map(|v| f32::from_bits(v.load(Ordering::Relaxed)));
