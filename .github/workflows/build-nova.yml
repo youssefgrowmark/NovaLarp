@@ -1,0 +1,82 @@
+# Builds NovaLarp's larp.exe on a Windows runner (MSVC, the Windows SDK's dxc, Rust from
+# rust-toolchain.toml) for the branches named below, and runs the tests of the code changed
+# there. Not upstream's CI: Nova's own, for building without a local toolchain.
+name: Build Nova
+
+on:
+  push:
+    branches: [update-2026-12-11]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: windows-latest
+    timeout-minutes: 150
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Toolchain
+        shell: pwsh
+        run: |
+          rustup show active-toolchain
+          rustc --version
+          cargo --version
+          $kits = 'C:\Program Files (x86)\Windows Kits\10\bin'
+          Get-ChildItem $kits -Directory | Where-Object { Test-Path (Join-Path $_.FullName 'x64\dxc.exe') } | Select-Object -ExpandProperty Name
+
+      - name: Build larp.exe (release)
+        shell: pwsh
+        run: cargo build --release -p larp
+
+      - name: Collect
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Force out | Out-Null
+          Copy-Item target\release\larp.exe out\
+          if (Test-Path target\release\larp.pdb) { Copy-Item target\release\larp.pdb out\ }
+          if (Test-Path target\shader-replace) { Copy-Item -Recurse target\shader-replace out\shader-replace }
+          git rev-parse HEAD | Out-File -Encoding ascii out\commit.txt
+          Get-FileHash out\larp.exe -Algorithm SHA256 | Format-List | Out-File -Encoding ascii out\larp.exe.sha256.txt
+          Get-ChildItem out | Format-Table Name, Length
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: nova-larp-${{ github.sha }}
+          path: out
+          retention-days: 14
+
+      # The changed code's tests (NOVA-NOTES.md). Some larp-gpu tests make a D3D12 device, which
+      # a runner without a GPU may not have: each step goes on past a failure, and the log says
+      # which ones failed.
+      - name: Test larp-shader
+        if: always()
+        continue-on-error: true
+        shell: pwsh
+        run: cargo test -p larp-shader
+
+      - name: Test larp-pipeline
+        if: always()
+        continue-on-error: true
+        shell: pwsh
+        run: cargo test -p larp-pipeline
+
+      - name: Test larp-game hooks
+        if: always()
+        continue-on-error: true
+        shell: pwsh
+        run: cargo test -p larp-game -- hooks
+
+      - name: Test larp-gpu (changed modules)
+        if: always()
+        continue-on-error: true
+        shell: pwsh
+        run: cargo test -p larp-gpu --lib -- dlss sampler mip_bias roots pipeline::host overlap_tests update_tests descriptor residency pager cardmem
+
+      - name: Test larp-hle (changed modules)
+        if: always()
+        continue-on-error: true
+        shell: pwsh
+        run: cargo test -p larp-hle --lib -- dstorage xasync
