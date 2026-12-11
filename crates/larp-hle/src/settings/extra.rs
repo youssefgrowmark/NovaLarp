@@ -192,6 +192,33 @@ pub(super) const STARTS: &[Start] = &[
         ],
         first: None,
     },
+    // GimzzyLarp V4.6 `graphics = low vram`, as an action beside the performance preset
+    // ([`apply_low_vram_preset`]).
+    Start {
+        key: "low_vram",
+        store: Store::Menu,
+        values: &[("low_vram", "look.start.low_vram.value"), ("restore", "look.preset.performance.restore")],
+        first: None,
+    },
+    // The Speed tab (GimzzyLarp V4.7 F10 > Speed): switches the layer reads at its start,
+    // set here with no file editing. Each one's variable goes first (`menu_choices`, larp run).
+    Start {
+        key: "ram_saving",
+        store: Store::Menu,
+        values: &[("auto", "menu.choice.auto"), ("1", "menu.choice.on"), ("0", "menu.choice.off")],
+        first: Some("LARP_RAM_GUARD"),
+    },
+    Start { key: "memory_warning", store: Store::Menu, values: ON_OFF, first: Some("LARP_MEMORY_WARNING") },
+    Start { key: "driver_cache_open", store: Store::Menu, values: ON_OFF, first: Some("LARP_DRIVER_CACHE_OPEN") },
+    Start { key: "small_buffers", store: Store::Menu, values: ON_OFF, first: Some("LARP_SMALL_BUFFERS_PLACED") },
+    Start {
+        key: "geometry_chunk",
+        store: Store::Menu,
+        values: &[("1", "1 MB"), ("2", "2 MB"), ("4", "4 MB")],
+        first: Some("LARP_GEOMETRY_CHUNK_MB"),
+    },
+    Start { key: "hair_shadows", store: Store::Menu, values: ON_OFF, first: Some("LARP_HAIR_TILE_SHADOWS") },
+    Start { key: "gi_ultra_fix", store: Store::Menu, values: ON_OFF, first: Some("LARP_GI_ULTRA_FIX") },
 ];
 
 pub(super) fn start(key: &str) -> Option<usize> {
@@ -284,6 +311,9 @@ fn set_controls_value_at(path: &std::path::Path, key: &str, to: &str) -> std::io
 pub(super) fn current(s: &State, i: usize) -> usize {
     if STARTS[i].key == "graphics_preset" {
         return usize::from(performance_backup_available(s));
+    }
+    if STARTS[i].key == "low_vram" {
+        return usize::from(low_vram_backup_available(s));
     }
     let o = &STARTS[i];
     if o.key == "panel_shown" {
@@ -486,6 +516,128 @@ pub(super) fn toggle_performance_preset(s: &mut State) {
     } else {
         apply_performance_preset(s);
     }
+}
+
+// ---------------------------------------------------------------- low vram
+
+/// The options the low-VRAM preset may lower; their values before it in menu_style.ini.
+const LOW_VRAM_KEYS: [&str; 3] = ["texture_detail", "upscaler_mode", "stream_budget"];
+const LOW_VRAM_MARKER: &str = "low_vram_preset_backup";
+/// The stream budget the preset holds at most, in MB (GimzzyLarp's 3 GB texture cache cap).
+const LOW_VRAM_BUDGET: u64 = 3000;
+
+fn low_vram_backup_key(key: &str) -> String {
+    format!("{LOW_VRAM_MARKER}_{key}")
+}
+
+pub(super) fn low_vram_backup_available(s: &State) -> bool {
+    menu::value(s, LOW_VRAM_MARKER).as_deref() == Some("1")
+}
+
+/// What the low-VRAM preset gives the title option `key` whose value is `now` (none: the
+/// default), as a choice's text; none where it saves nothing more. It only ever saves more:
+/// textures at least one level down, the render size at most balanced's (left at the default,
+/// the layer's own size is kept). (GimzzyLarp V4.6 `low_vram_value`.)
+fn low_vram_text(key: &str, now: Option<f64>) -> Option<&'static str> {
+    match key {
+        "texture_detail" => (now.unwrap_or(0.0) < 1.0).then_some("1 level down"),
+        "upscaler_mode" => now.filter(|&v| v > 0.58 + 1e-4).map(|_| "balanced"),
+        _ => None,
+    }
+}
+
+/// Whether the stream budget kept (`""` the default, else MB) is over the preset's.
+fn low_vram_budget_over(kept: Option<&str>) -> bool {
+    kept.filter(|v| !v.is_empty()).and_then(|v| v.parse::<u64>().ok()).is_none_or(|mb| mb > LOW_VRAM_BUDGET)
+}
+
+/// The low-VRAM preset for cards of 8 GB or less (GimzzyLarp V4.6 F10 > Graphics > low vram):
+/// textures at least one level down, the upscaler's render size no larger than balanced and
+/// the stream budget at most 3000 MB (at the next start; left alone when the command line or
+/// the launcher gives it). Values the environment fixes are left. What it changed is kept in
+/// menu_style.ini for [`restore_low_vram_preset`].
+pub(super) fn apply_low_vram_preset(s: &mut State) {
+    let had_backup = low_vram_backup_available(s);
+    let mut changes: Vec<(usize, &'static str, super::Pick, String)> = Vec::new();
+    for key in ["texture_detail", "upscaler_mode"] {
+        let Some(index) = s.opts.iter().position(|o| o.def.key == key) else { continue };
+        let opt = &s.opts[index];
+        if opt.env.is_some() {
+            continue;
+        }
+        let now = opt.wanted.map(|i| opt.def.choices[i].value);
+        if let Some(text) = low_vram_text(key, now)
+            && let Some(pick) = super::parse(opt.def, text)
+        {
+            let previous = opt.wanted.map_or_else(|| "default".to_owned(), |i| opt.def.choices[i].text.to_owned());
+            changes.push((index, key, pick, previous));
+        }
+    }
+    let budget_kept = menu::value(s, "stream_budget");
+    let budget = start("stream_budget").is_some_and(|i| !fixed(i)) && low_vram_budget_over(budget_kept.as_deref());
+    if changes.is_empty() && !budget {
+        s.menu.note = Some(larp_core::i18n::text("look.start.low_vram.nothing").to_owned());
+        return;
+    }
+    if !had_backup {
+        for (_, key, _, previous) in &changes {
+            menu::set_value(s, &low_vram_backup_key(key), Some(previous.as_str()));
+        }
+        if budget {
+            let previous = budget_kept.clone().filter(|v| !v.is_empty()).unwrap_or_else(|| "default".to_owned());
+            menu::set_value(s, &low_vram_backup_key("stream_budget"), Some(previous.as_str()));
+        }
+        menu::set_value(s, LOW_VRAM_MARKER, Some("1"));
+    }
+    for (index, _, pick, _) in changes {
+        menu::change(s, index, pick);
+    }
+    if budget {
+        menu::set_value(s, "stream_budget", Some(LOW_VRAM_BUDGET.to_string().as_str()));
+    }
+    s.menu.note = Some(larp_core::i18n::text("look.start.low_vram.applied").to_owned());
+}
+
+/// The values the low-VRAM preset changed, as they were before it.
+pub(super) fn restore_low_vram_preset(s: &mut State) {
+    if !low_vram_backup_available(s) {
+        s.menu.note = Some(larp_core::i18n::text("look.preset.performance.no_backup").to_owned());
+        return;
+    }
+    for key in ["texture_detail", "upscaler_mode"] {
+        let Some(value) = menu::value(s, &low_vram_backup_key(key)) else { continue };
+        if let Some(index) = s.opts.iter().position(|o| o.def.key == key)
+            && let Some(pick) = super::parse(s.opts[index].def, &value)
+        {
+            menu::change(s, index, pick);
+        }
+    }
+    if let Some(value) = menu::value(s, &low_vram_backup_key("stream_budget")) {
+        menu::set_value(s, "stream_budget", (value != "default").then_some(value.as_str()));
+    }
+    for key in LOW_VRAM_KEYS {
+        menu::set_value(s, &low_vram_backup_key(key), None);
+    }
+    menu::set_value(s, LOW_VRAM_MARKER, None);
+    s.menu.note = Some(larp_core::i18n::text("look.start.low_vram.restored").to_owned());
+}
+
+pub(super) fn toggle_low_vram_preset(s: &mut State) {
+    if low_vram_backup_available(s) {
+        restore_low_vram_preset(s);
+    } else {
+        apply_low_vram_preset(s);
+    }
+}
+
+// ------------------------------------------------------------------- quit
+
+/// Ends the game (GimzzyLarp V4.6 F10 > Quit game): the pads let go as at a restart, then the
+/// process ends. The settings are already written at each change.
+pub(super) fn quit() -> ! {
+    println!("settings       menu: quitting");
+    crate::modules::gameinput::shutdown();
+    std::process::exit(0);
 }
 
 // ---------------------------------------------------------------- restart

@@ -15234,6 +15234,73 @@ impl<'a> Lower<'a> {
                     }
                 }
             }
+            // A point sampler of the console with its truncation bit clear (word 0, bit 27) rounds
+            // the scaled coordinate to nearest-even on a grid of a texel, then drops the fraction;
+            // the host's (D3D's) truncates. On NVIDIA, u = n * (1 / w) a few ULPs above an edge
+            // reads the texel before it, where the console rounds to the one after.
+            //
+            // For the programs `by_hash::ROUNDED_POINT_SAMPLES` names (each entry says which of its
+            // samples read at edges and what the texel before breaks), the coordinates move up by
+            // 1/512 of a texel of the level the host reads, half that grid step. That moves only
+            // coordinates within 1/512 of a texel below an edge; a coordinate further below reads
+            // what it read before. Every other program truncates as the host does. Unnormalised
+            // coordinates, implicit levels, cubes, gathers, samplers with a linear mip filter, and
+            // samplers from the heap or chosen by control flow are left alone. (larpcity/larp PR
+            // 4426, as GimzzyLarp V4.6 ported it: dark squares on sunlit ground with soft shadows.)
+            if op == 62
+                && super::by_hash::current_lowering().rounded_points
+                && !*unorm
+                && kind != 9
+                && let Source::Constant(w) = ss
+                && let [w0, w1, w2, w3, ..] = w[..]
+                && point_rounds(w0, w2)
+            {
+                let (i32t, f32t) = (self.s.t.i32, self.s.t.f32);
+                let dims = self.s.m.named_struct("dx.types.Dimensions", vec![i32t; 4]);
+                let zero = self.s.m.i32(0);
+                let sampler = super::StaticSampler::from_words([w0, w1, w2, w3]);
+                // The level the host's sampler reads: the named one (0 for `_lz`) plus the
+                // sampler's bias, within the sampler's levels, rounded half up (D3D's point mip
+                // filter), within the view's. It is level 0, with nothing to compute, when the
+                // sampler's levels are 0 to 0 (as without a mip filter) or for `_lz` with no
+                // bias up and no least level above 0.
+                let named_level = name == "image_sample_l";
+                let mip = if sampler.max_lod == 0.0 && sampler.min_lod == 0.0
+                    || !named_level && sampler.mip_lod_bias <= 0.0 && sampler.min_lod == 0.0
+                {
+                    zero
+                } else {
+                    let bias = self.s.m.f32(sampler.mip_lod_bias.to_bits());
+                    let biased = if named_level {
+                        let lod = addr_packed(self, coord_base, coords)?;
+                        let lod = to_float(self, lod);
+                        self.s.m.bin(c, Bin::Add, lod, bias)
+                    } else {
+                        bias
+                    };
+                    let hi = self.s.m.f32(sampler.max_lod.to_bits());
+                    let lo = self.s.m.f32(sampler.min_lod.to_bits());
+                    let lod = self.binary(36, biased, hi); // min
+                    let lod = self.binary(35, lod, lo); // max
+                    let half = self.s.m.f32(0.5f32.to_bits());
+                    let lod = self.s.m.bin(c, Bin::Add, lod, half);
+                    // The sampler's bounds are nonnegative, so conversion floors the level.
+                    let mip = self.s.m.cast(c, Cast::FpToUi, lod, i32t);
+                    let base = self.s.op(c, "getDimensions", Attr::ReadOnly, dims, 72, &[h, zero]);
+                    let levels = self.s.m.extract(c, base, 3);
+                    let one = self.s.m.i32(1);
+                    let last = self.s.m.bin(c, Bin::Sub, levels, one);
+                    self.s.op(c, "binary.i32", Attr::ReadNone, i32t, 40, &[mip, last]) // UMin
+                };
+                let d = self.s.op(c, "getDimensions", Attr::ReadOnly, dims, 72, &[h, mip]);
+                let step = self.s.m.f32((1.0f32 / 512.0).to_bits());
+                for (k, slot) in cs.iter_mut().enumerate().take(spatial) {
+                    let n = self.s.m.extract(c, d, k as u32);
+                    let n = self.s.m.cast(c, Cast::UiToFp, n, f32t);
+                    let by = self.s.m.bin(c, Bin::SDiv, step, n);
+                    *slot = self.s.m.bin(c, Bin::Add, *slot, by);
+                }
+            }
             let mut args = vec![h, sh];
             args.extend(&cs);
             let clamp = if has_cl {
@@ -17306,6 +17373,13 @@ const RCP_CARRIERS: &[&str] = &[
     "v_min_f32",
     "v_max_f32",
 ];
+
+/// Whether a console sampler's words round a point sample (larpcity/larp PR 4426): its
+/// truncation bit (word 0, bit 27) clear, point magnification and minification (word 2, bits
+/// 20-23 zero) and a point or no mip filter (word 2, bits 26-27 at most 1).
+fn point_rounds(word0: u32, word2: u32) -> bool {
+    word0 & (1 << 27) == 0 && word2 >> 20 & 0xF == 0 && word2 >> 26 & 3 <= 1
+}
 
 /// [`Lower::rcp_rounded`] on bits: `r` (near `1 / a`) moved to the rounded reciprocal.
 #[cfg(test)]

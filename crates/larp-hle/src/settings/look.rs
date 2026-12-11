@@ -57,6 +57,8 @@ pub(super) enum Item {
     Import,
     /// Starts the game again (two presses).
     Restart,
+    /// Ends the game (two presses; GimzzyLarp V4.6).
+    Quit,
     /// Keyboard driving (takes effect after a restart).
     KeyboardDriving,
 }
@@ -84,7 +86,7 @@ const LAYOUT: &[(&str, &[(&str, &[&str])])] = &[
             ("look.section.fov", &["fov_third_on_foot", "fov_third_vehicle", "fov_first_on_foot", "fov_first_vehicle"]),
             ("look.section.language", &["language"]),
             ("look.section.output", &["+stretch"]),
-            ("look.section.menu", &["*style", "*see", "*text", "*export", "*import", "*restart"]),
+            ("look.section.menu", &["*style", "*see", "*text", "*export", "*import", "*restart", "*quit"]),
         ],
     ),
     (
@@ -115,7 +117,18 @@ const LAYOUT: &[(&str, &[(&str, &[&str])])] = &[
         "look.tab.upscaling",
         &[
             ("look.section.upscaler", &["upscaler", "scaling_mode", "upscaler_mode", "upscaler_sharpening"]),
-            ("look.section.detail", &["taa", "texture_detail", "+graphics_preset"]),
+            ("look.section.detail", &["taa", "texture_detail", "+graphics_preset", "+low_vram"]),
+        ],
+    ),
+    // F10 > Speed (GimzzyLarp V4.7): RAM saving, shader build and memory switches, no file
+    // editing; each takes effect at the next start.
+    (
+        "look.tab.speed",
+        &[
+            ("look.section.ram", &["+ram_saving", "+memory_warning"]),
+            ("look.section.shader_build", &["+driver_cache_open"]),
+            ("look.section.video_memory", &["+small_buffers", "+geometry_chunk"]),
+            ("look.section.fixes", &["+hair_shadows", "+gi_ultra_fix"]),
         ],
     ),
     (
@@ -180,6 +193,9 @@ fn tabs(s: &State) -> Vec<Tab> {
                             }
                             if k == "*restart" {
                                 return Some(Item::Restart);
+                            }
+                            if k == "*quit" {
+                                return Some(Item::Quit);
                             }
                             if k == "*export" {
                                 return Some(Item::Export);
@@ -288,7 +304,7 @@ fn set_to(s: &mut State, item: Item, to: usize) {
             }
         }
         Item::KeyboardDriving => menu::set_keyboard_driving(s, to != 0),
-        Item::Restart | Item::Export | Item::Import => {}
+        Item::Restart | Item::Quit | Item::Export | Item::Import => {}
     }
 }
 
@@ -302,6 +318,7 @@ pub(super) fn act_on(s: &mut State, act: u32) {
     let list = rows(&tabs[tab]);
     let at = s.menu.look.row[tab].min(list.len().saturating_sub(1));
     let armed = s.menu.note.as_deref() == Some(t("look.restart.again"));
+    let quit_armed = s.menu.note.as_deref() == Some(t("look.quit.again"));
     s.menu.note = None;
     // Reset the tab? Yes or no, nothing else.
     if s.menu.look.ask_reset {
@@ -374,6 +391,14 @@ pub(super) fn act_on(s: &mut State, act: u32) {
                     }
                 }
             }
+            Some(Item::Quit) => {
+                if act & CONFIRM != 0 {
+                    if quit_armed {
+                        super::extra::quit();
+                    }
+                    s.menu.note = Some(t("look.quit.again").to_owned());
+                }
+            }
             Some(Item::Style) => {
                 if act & RESET == 0 || menu::classic(s) {
                     menu::switch_style(s);
@@ -406,6 +431,15 @@ pub(super) fn act_on(s: &mut State, act: u32) {
                     super::extra::apply_performance_preset(s);
                 } else if act & (RESET | LEFT) != 0 {
                     super::extra::restore_performance_preset(s);
+                }
+            }
+            Some(&Item::Start(i)) if super::extra::STARTS[i].key == "low_vram" => {
+                if act & CONFIRM != 0 {
+                    super::extra::toggle_low_vram_preset(s);
+                } else if act & RIGHT != 0 {
+                    super::extra::apply_low_vram_preset(s);
+                } else if act & (RESET | LEFT) != 0 {
+                    super::extra::restore_low_vram_preset(s);
                 }
             }
             Some(&Item::Start(i)) if super::extra::fixed(i) => {
@@ -597,6 +631,14 @@ fn view(s: &State) -> View {
                     dim: false,
                     pending: false,
                 },
+                Item::Quit => Line::Row {
+                    label: t("look.quit.label").to_owned(),
+                    value: t("look.quit.value").to_owned(),
+                    values: vec![t("look.quit.value").to_owned()],
+                    control: Control::Choice,
+                    dim: false,
+                    pending: false,
+                },
                 Item::KeyboardDriving => {
                     let on = mouse::keyboard_driving_wanted();
                     let pending = on != crate::vehicle::keyboard_driving();
@@ -726,6 +768,12 @@ fn view(s: &State) -> View {
             Vec::new(),
             Vec::new(),
         ),
+        Some(Item::Quit) => (
+            t("look.quit.label").to_owned(),
+            t("look.quit.about").to_owned(),
+            Vec::new(),
+            Vec::new(),
+        ),
         Some(Item::KeyboardDriving) => (
             t("controls.keyboard_driving.label").to_owned(),
             t("controls.about.keyboard_driving").to_owned(),
@@ -764,6 +812,7 @@ fn view(s: &State) -> View {
                 o.key,
                 "display_mode"
                     | "graphics_preset"
+                    | "low_vram"
                     | "ds_trigger_strength"
                     | "ds_lightbar"
                     | "haptics_gain"

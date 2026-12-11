@@ -2526,6 +2526,16 @@ pub(crate) fn buffer_bytes(this: This) -> Option<(*mut u8, u64)> {
     (r.desc.dimension == BUFFER).then(|| (r.data(), r.desc.width))
 }
 
+/// The width the title gave texture `this`; `None` for buffers and for
+/// what is not a resource of ours (GimzzyLarp V4.7).
+pub(crate) fn texture_width(this: This) -> Option<u64> {
+    if !is_resource(this) {
+        return None;
+    }
+    let r = resource(this);
+    (r.desc.dimension != BUFFER).then_some(r.desc.width)
+}
+
 impl Resource {
     fn data(&self) -> *mut u8 {
         match self.backing {

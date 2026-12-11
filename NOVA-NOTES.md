@@ -204,6 +204,90 @@ still open" (`crates/larp-shader/src/emit/by_hash/stripped_gone.rs`).
   draw dark blocks for these six. The plain cascades program has a hand-written replacement
   (`shaders/replace/191ecaed66eea3b1.compute.hlsl`) that a fix could follow.
 
+## Ported from GimzzyLarp V4.6 / V4.7 (2026-12-11, fifth pass)
+
+Source: `Downloads\GimzzyLarp-V4.7\gimzzylarp` (GPL-3.0-or-later). Gimzzy's tree has diverged far
+from Nova (about 100 files Nova does not have: its own mouse and keyboard layer, its own audio stack,
+its own F10 menu), so each item was ported by hand at Nova's own site. Below is where each item of
+its V4.7 update text stands in Nova.
+
+Ported:
+
+- **Drive nearly full / PC memory nearly out warnings** (V4.6/V4.7 `memwatch.rs`):
+  `crates/larp-gpu/src/memwatch.rs`, started beside `ramguard` in `host.rs`. A line at the top of the
+  screen while the shader cache's drive (`LARP_CACHE_DIR`) has under 2 GB free, or (at most once in ten
+  minutes) when the PC has under 2 GB of commit left after the game has run (`LARP_MEMORY_WARNING=0`
+  turns that one off; F10 > Speed). Also memory lines in the log when the frame rate collapses
+  (`memory (FRAMES COLLAPSED): …`, `memory: card by pool: …`; `LARP_MEMORY_WATCH=0` turns the thread off).
+- **Drag the panels with the mouse** (V4.7 `overlay::drag`): `crates/larp-gpu/src/overlay.rs`
+  (`MOVED`, `RECTS`, `drag`, `positions`, `place_rect`) and `crates/larp-hle/src/modules/gameinput.rs`
+  `drag_panels`. While F10 is open (the pointer is free), the left button drags the F9 panel, the top
+  warning/progress panel or the classic F10 panel; the topmost is tried first and a picture as large as
+  the output (the new look) does not move. Places kept in `panels.txt` beside `settings.ini`.
+- **Quit game** (V4.6): a row in both F10 styles (classic panel's first page, new look's Display > Menu
+  section), two presses (`extra::quit`).
+- **Low VRAM preset** (V4.6 `graphics = low vram`): `extra.rs` `apply_low_vram_preset`, a row beside
+  the performance preset (Upscaling > Detail). Only ever saves more: texture detail at least 1 level
+  down, upscaler mode no larger than balanced (left at default: kept), stream budget at most 3000 MB
+  unless the command line / launcher gives it (Nova's launcher does: `stream_budget = 2816`). Kept
+  values restore with the same row.
+- **F10 > Speed tab** (V4.7, new look only): start options for the switches Nova has — Save RAM
+  (`LARP_RAM_GUARD`; Nova's launcher sets it to 1, so the row shows as fixed), low memory warning,
+  open driver cache in menu, reuse small GPU memory, geometry memory step (1/2/4 MB), hair sun
+  shadows, GI ultra reflections fix. Mapped to their variables at the start in `run.rs`
+  `menu_choices`. Gimzzy's other Speed rows (`LARP_URGENT_HELP`, `LARP_KEEP_SIBLINGS`,
+  `LARP_DRIVER_FILL`, `LARP_WARM`, `LARP_PIPELINE_THREADS`, `LARP_COMPILE_ASYNC`, …) drive Gimzzy
+  subsystems Nova does not have.
+- **Less video memory held by the geometry pool** (V4.7, Nerr): `pieces.rs` `chunk()`, the sparse
+  geometry buffers mapped in 1 MiB chunks instead of 4 (`LARP_GEOMETRY_CHUNK_MB=1|2|4`).
+- **Small buffers in a standing heap, fewer hitches** (V4.7, Nerr 5.2 / koolaid): `host.rs`
+  `Host::uav_piece` (a `heaps::buffer` piece, not zeroed) for the indirect budget (zeroed by its list)
+  and uploaded buffer-object copies (`shadow.rs`). `LARP_SMALL_BUFFERS_PLACED=0`: committed as before.
+- **The driver opens its disk cache at the menu** ("less stutter after the menu"): `pipeline/blobs.rs`
+  `open_driver_cache`, once, at the first graphics pipeline made from its blob: the same pipeline is
+  also compiled without it and let go. `LARP_DRIVER_CACHE_OPEN=0`: not done. Log line: `one pipeline
+  compiled without its blob at the start, for the driver to open its disk cache before play`.
+- **Glowing hair with ray-traced local shadows low** (V4.7, larp frontier RC9):
+  `apps/larp/src/hair.rs`, bit 28 of the strand hair's draw flags set (title+0x3B10A5, 15 bytes, the
+  35 bytes there compared first). `LARP_HAIR_TILE_SHADOWS=off` leaves it. Nova's settings have
+  `rt_local_shadows = low`, so it applies.
+- **Blurry picture with Windows display scaling above 100%** (V4.7): `apps/larp/src/main.rs`
+  `dpi_aware`, Per-Monitor V2 before any window. The swap chain keeps the title's own output size
+  (1920x1080 in Nova's runs), so this removes the second stretch rather than raising the render cost.
+  `LARP_DPI_AWARE=0` leaves the process as Windows starts it.
+- **Water reflections at global illumination ultra** (V4.7, Nerr 5.2): `apps/larp/src/gi_ultra.rs`
+  (the ultra row's three empty reflection ranges given medium's, all four rows compared first;
+  `LARP_GI_ULTRA_FIX=0`) and `draw.rs` `sr_water_resolve_back` (the water's temporal resolve dispatched
+  from its full-resolution record), with `resource::texture_width`. Nova runs GI medium, so this only
+  matters at ultra.
+- **Dark squares on sunlit ground with soft shadows** (V4.6, larpcity/larp PR 4426): translator change,
+  `emit/by_hash/rounded_point_samples.rs` (CS_MinMaxGenerateMipMaps `52a86f2c41d1882b`),
+  `by_hash::Lowering::rounded_points` (cache tag 11, only that program's key changes) and `lower.rs`
+  `point_rounds`: its point samples move up by 1/512 texel. Gimzzy's cube test (`kind == 5`) is
+  `kind == 9` in Nova's numbering. Nova runs `shadow_soft_shadows = high`, so it applies. One
+  program is translated again on the first start.
+
+Already in Nova before this pass (nothing to port):
+
+- Field of view (rc.3's four FOV rows, in degrees, Display > Field of view).
+- Keyboard driving (Controls > Vehicle).
+- Panel opacity (HUD > Panels > panel opacity for F9; Display > Menu > menu background transparency).
+- RAM saving on by default (`ramguard.rs`: the NVIDIA DXCache trim and RAM relief, on at <= 20 GiB).
+- Safer shader compiling when RAM runs low (fourth pass V10, `wait_for_memory_headroom`, watches
+  physical memory and commit).
+- A crash in a compile worker no longer hangs the start screen (`Pending::catch_make`).
+- Blue lines on water edges (fourth pass V1; Nova-Larp also runs `alias_share = off`).
+- Dark faces at the mirror (fourth pass V8).
+- Lost quick key presses (`gameinput/taps.rs`, LarpCity v1.3.0).
+
+Not ported:
+
+- **Sound clipping**: Gimzzy's fix put its own XMA decoder back to its V4.0.4 code after its 4.5.2
+  change. Nova's audio stack is a different one (`apu.rs` 1,772 lines vs Gimzzy's 459) and never took
+  that change.
+- Gimzzy's own extras that its update text does not name (`LARP_GAME_LANGUAGE`,
+  `LARP_HIDE_PIPELINE_BANNER`, pad merge, speckle filter colour, Gimzzy's car-reflection filter fix).
+
 ## Building on another Windows PC
 
 1. Install **Visual Studio 2022 Build Tools** with the "Desktop development with C++" workload

@@ -2587,12 +2587,14 @@ impl Shadow {
 
     /// The copy of the buffer object `object` (`crate::bufobj`): as
     /// [`Shadow::owned_copy`]'s, a buffer in the card's memory of the
-    /// object's size on 64 KiB, made zeroed, that no CPU maps; counted
-    /// apart from the copies of memory the GPU owns.
+    /// object's size on 64 KiB, that no CPU maps; counted apart from the
+    /// copies of memory the GPU owns. A piece of a standing heap where one
+    /// fits (`Host::uav_piece`, not zeroed): the whole object goes up before
+    /// the first submission that reads it (GimzzyLarp V4.7, from Nerr 5.2).
     fn uploaded_copy(object: Arc<crate::bufobj::Object>) -> Option<Shadow> {
         let (start, len) = (object.start as u64, object.len as u64);
         let size = len.next_multiple_of(1 << 16);
-        let buffer = host()?.uav_buffer(crate::hostmem::Pool::Copies, size)?;
+        let buffer = host()?.uav_piece(crate::hostmem::Pool::Copies, size)?;
         crate::host::name(&buffer, || format!("buffer object {start:#x}+{len:#x}, uploaded"));
         // SAFETY: a live buffer.
         let gpu = unsafe { buffer.GetGPUVirtualAddress() };

@@ -716,6 +716,113 @@ fn squeeze_of(width: u32, height: u32) -> (u32, u32) {
     }
 }
 
+/// Where the player dragged a place's panel, as a part of the room left beside it (0 the left
+/// or top edge, 1 the right or bottom one), so that it stays there at any output size and panel
+/// size. `None`: where it stands by itself. (GimzzyLarp V4.7.)
+static MOVED: Mutex<[Option<[f32; 2]>; 3]> = Mutex::new([None; 3]);
+/// Where each place's panel was last copied: x, y, width, height, the back buffer's width and height.
+static RECTS: Mutex<[Option<[u32; 6]>; 3]> = Mutex::new([None; 3]);
+
+#[derive(Default)]
+struct Drag {
+    was_down: bool,
+    /// The place held, and the cursor's offset into its panel (back buffer pixels).
+    held: Option<(usize, [f32; 2])>,
+    moved: bool,
+}
+
+static DRAG: Mutex<Drag> = Mutex::new(Drag { was_down: false, held: None, moved: false });
+
+fn lock<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
+    m.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+/// Where a panel of `size` goes on an `output`: dragged to `moved`, else `home`.
+fn placed(moved: Option<[f32; 2]>, home: (u32, u32), size: (u32, u32), output: (u32, u32)) -> (u32, u32) {
+    let Some([fx, fy]) = moved else { return home };
+    let at = |f: f32, room: u32| (f.clamp(0.0, 1.0) * room as f32).round() as u32;
+    (at(fx, output.0.saturating_sub(size.0)), at(fy, output.1.saturating_sub(size.1)))
+}
+
+/// [`placed`] for `place`, the rectangle kept for [`drag`].
+fn place_rect(place: Place, home: (u32, u32), size: (u32, u32), output: (u32, u32)) -> (u32, u32) {
+    let (x, y) = placed(lock(&MOVED)[place as usize], home, size, output);
+    lock(&RECTS)[place as usize] = Some([x, y, size.0, size.1, output.0, output.1]);
+    (x, y)
+}
+
+/// The mouse on the panels, while the pointer is free (the F10 menu open): the left button
+/// pressed on a panel drags it. The panels drawn last (the top one, then the corner's) are
+/// tried first, and one as wide or as high as the output (the new look's picture) does not move.
+/// `at` is the cursor in a window's client area of `client` size. Returns true when a drag that
+/// moved a panel ends (time to keep [`positions`]). (GimzzyLarp V4.7.)
+pub fn drag(at: (i32, i32), client: (i32, i32), down: bool) -> bool {
+    let mut drag = lock(&DRAG);
+    let pressed = down && !drag.was_down;
+    drag.was_down = down;
+    if !down {
+        drag.held = None;
+        return std::mem::take(&mut drag.moved);
+    }
+    if client.0 <= 0 || client.1 <= 0 {
+        return false;
+    }
+    let rects = *lock(&RECTS);
+    let back = |r: &[u32; 6]| [at.0 as f32 * r[4] as f32 / client.0 as f32, at.1 as f32 * r[5] as f32 / client.1 as f32];
+    if pressed {
+        drag.held = [Place::Top, Place::Corner, Place::Middle].into_iter().map(|p| p as usize).find_map(|i| {
+            let r = rects[i].filter(|_| SLOTS[i].shown.load(Ordering::Acquire))?;
+            // As wide or as high as the output (the new look's picture): not a panel to move.
+            if r[2] >= r[4] || r[3] >= r[5] {
+                return None;
+            }
+            let [x, y] = back(&r);
+            let [dx, dy] = [x - r[0] as f32, y - r[1] as f32];
+            ((0.0..r[2] as f32).contains(&dx) && (0.0..r[3] as f32).contains(&dy)).then_some((i, [dx, dy]))
+        });
+    }
+    let Some((i, grip)) = drag.held else { return false };
+    let Some(r) = rects[i] else { return false };
+    let [x, y] = back(&r);
+    let part = |to: f32, room: u32| if room == 0 { 0.0 } else { (to / room as f32).clamp(0.0, 1.0) };
+    let new = [part(x - grip[0], r[4].saturating_sub(r[2])), part(y - grip[1], r[5].saturating_sub(r[3]))];
+    let now = placed(Some(new), (0, 0), (r[2], r[3]), (r[4], r[5]));
+    if now != (r[0], r[1]) {
+        lock(&MOVED)[i] = Some(new);
+        drag.moved = true;
+    }
+    false
+}
+
+/// Whether a panel is being dragged (the press is the drag's, not the menu's).
+pub fn dragging() -> bool {
+    lock(&DRAG).held.is_some()
+}
+
+/// The dragged places, a line each: the place's number and its two parts.
+pub fn positions() -> String {
+    lock(&MOVED).iter().enumerate().filter_map(|(i, m)| m.map(|[x, y]| format!("{i} {x:.4} {y:.4}\n"))).collect()
+}
+
+/// [`positions`] read back; lines that are not one are left out.
+pub fn set_positions(text: &str) {
+    let mut moved = lock(&MOVED);
+    for line in text.lines() {
+        let mut words = line.split_whitespace();
+        let mut next = || words.next()?.parse::<f32>().ok().filter(|v| v.is_finite());
+        if let (Some(i), Some(x), Some(y)) = (next(), next(), next())
+            && let Some(slot) = moved.get_mut(i as usize)
+        {
+            *slot = Some([x.clamp(0.0, 1.0), y.clamp(0.0, 1.0)]);
+        }
+    }
+}
+
+/// Every dragged panel back where it stands by itself.
+pub fn reset_positions() {
+    *lock(&MOVED) = [None; 3];
+}
+
 pub(crate) use copy::record;
 
 /// A painted picture blended over the back buffer by each pixel's alpha:
@@ -1067,11 +1174,13 @@ mod copy {
         if f.Width + inset > width || f.Height + inset > height {
             return None;
         }
-        let (x, y) = match place {
+        let home = match place {
             Place::Middle => ((width - f.Width) / 2, (height - f.Height) / 2),
             Place::Corner => super::panels::place((f.Width, f.Height), (width, height), inset),
             Place::Top => ((width - f.Width) / 2, inset),
         };
+        // Where the player dragged it, if anywhere (GimzzyLarp V4.7).
+        let (x, y) = super::place_rect(place, home, (f.Width, f.Height), (width, height));
         let from = D3D12_TEXTURE_COPY_LOCATION {
             // SAFETY: a borrowed pointer the location never releases.
             pResource: unsafe { std::mem::transmute_copy(buffer) },
@@ -1107,14 +1216,37 @@ mod copy {
         if f.Width > width || f.Height > height {
             return None;
         }
-        let at = match place {
+        let home = match place {
             Place::Corner => super::panels::place((f.Width, f.Height), (width, height), (14 * height).div_ceil(941)),
             _ => ((width - f.Width) / 2, (height - f.Height) / 2),
         };
+        let at = super::place_rect(place, home, (f.Width, f.Height), (width, height));
         super::blend::draw(host, list, back, format, (width, height), buffer, f.RowPitch, at, (f.Width, f.Height))
             .then(|| buffer.clone())
     }
 
+}
+
+#[cfg(test)]
+mod drag_tests {
+    use super::*;
+
+    #[test]
+    fn a_dragged_panel_stays_inside_the_output_at_any_size() {
+        let size = (300, 200);
+        assert_eq!(placed(None, (16, 16), size, (1920, 1080)), (16, 16));
+        assert_eq!(placed(Some([1.0, 0.0]), (16, 16), size, (1920, 1080)), (1620, 0));
+        assert_eq!(placed(Some([1.0, 1.0]), (16, 16), size, (1280, 720)), (980, 520));
+        assert_eq!(placed(Some([2.0, -1.0]), (0, 0), size, (200, 100)), (0, 0));
+    }
+
+    #[test]
+    fn positions_come_back_as_written() {
+        set_positions("1 0.5000 0.2500\nnonsense\n9 1 1\n");
+        assert_eq!(positions(), "1 0.5000 0.2500\n");
+        reset_positions();
+        assert_eq!(positions(), "");
+    }
 }
 
 #[cfg(test)]

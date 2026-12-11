@@ -135,6 +135,22 @@ const OWN: u64 = LARGE / 2;
 /// then waits for: `Host::copies_behind_tiles`), small against what a
 /// buffer holds.
 const CHUNK: u64 = 4 << 20;
+
+/// The chunk a large buffer's memory is mapped in: `LARP_GEOMETRY_CHUNK_MB`
+/// (1, 2 or 4), else 1 MiB (GimzzyLarp V4.7, from Nerr). A chunk is held while
+/// any piece lies on it, so smaller chunks hold less memory beyond the pieces
+/// alive (Nerr measured a drive at 4 MiB holding up to 537 MB of the geometry
+/// pool for 471 MB of pieces), at the cost of more tile mappings. [`CHUNK`] is
+/// the largest.
+fn chunk() -> u64 {
+    static CHOSEN: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
+    *CHOSEN.get_or_init(|| {
+        match std::env::var("LARP_GEOMETRY_CHUNK_MB").ok().and_then(|v| v.trim().parse::<u64>().ok()) {
+            Some(mb @ (1 | 2 | 4)) => (mb << 20).min(CHUNK),
+            _ => 1 << 20,
+        }
+    })
+}
 /// Upload memory is cut from buffers of this size; a request over
 /// [`OWN_UPLOAD`] gets a buffer of its own.
 const UPLOAD: u64 = 32 << 20;
@@ -481,7 +497,7 @@ impl State {
         let sparse = if large {
             let sparse = crate::sparse::Sparse::new(
                 size,
-                CHUNK,
+                chunk(),
                 windows::Win32::Graphics::Direct3D12::D3D12_RESOURCE_STATE_COMMON,
                 crate::sparse::Class::Geometry,
             );

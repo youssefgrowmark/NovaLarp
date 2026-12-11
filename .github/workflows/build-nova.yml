@@ -5,7 +5,7 @@ name: Build Nova
 
 on:
   push:
-    branches: [update-2026-12-11]
+    branches: [update-2026-12-11, gimzzy-4.7-port]
   workflow_dispatch:
 
 permissions:
@@ -73,10 +73,16 @@ jobs:
         if: always()
         continue-on-error: true
         shell: pwsh
-        run: cargo test -p larp-gpu --lib -- dlss sampler mip_bias roots pipeline::host overlap_tests update_tests descriptor residency pager cardmem
+        run: cargo test -p larp-gpu --lib -- dlss sampler mip_bias roots pipeline::host overlap_tests update_tests descriptor residency pager cardmem overlay memwatch pieces blobs
 
       - name: Test larp-hle (changed modules)
         if: always()
         continue-on-error: true
         shell: pwsh
-        run: cargo test -p larp-hle --lib -- dstorage xasync
+        run: cargo test -p larp-hle --lib -- dstorage xasync settings
+
+      - name: Test larp-core (locale catalogs)
+        if: always()
+        continue-on-error: true
+        shell: pwsh
+        run: cargo test -p larp-core

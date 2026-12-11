@@ -540,7 +540,51 @@ fn menu_input(pads: &[Option<PadState>; PADS], keys: &[KeyState]) -> bool {
     if pad_pressed || !keys.is_empty() {
         menu::from_pad(pad_pressed && keys.is_empty());
     }
+    #[cfg(windows)]
+    drag_panels(menu::is_open());
     menu::input_with_state(held, pad_buttons, &raw_vks)
+}
+
+/// The panels (F9's, the warnings at the top, the classic F10 panel) dragged with the left
+/// button while the F10 menu frees the pointer (`larp_gpu::overlay::drag`); their places kept in
+/// `panels.txt` beside the settings file and read back at the first poll. (GimzzyLarp V4.7.)
+#[cfg(windows)]
+fn drag_panels(menu_open: bool) {
+    use std::sync::OnceLock;
+    use windows_sys::Win32::Foundation::{POINT, RECT};
+    use windows_sys::Win32::Graphics::Gdi::ScreenToClient;
+    use windows_sys::Win32::UI::Input::KeyboardAndMouse::GetAsyncKeyState;
+    use windows_sys::Win32::UI::WindowsAndMessaging::{GetClientRect, GetCursorPos, GetForegroundWindow, GetWindowThreadProcessId};
+    static KEPT: OnceLock<std::path::PathBuf> = OnceLock::new();
+    let kept = KEPT.get_or_init(|| {
+        let path = crate::runtime::title().settings_file().with_file_name("panels.txt");
+        if let Ok(text) = std::fs::read_to_string(&path) {
+            larp_gpu::overlay::set_positions(&text);
+        }
+        path
+    });
+    if !menu_open && !larp_gpu::overlay::dragging() {
+        return;
+    }
+    let mut at = POINT { x: 0, y: 0 };
+    let mut client = RECT { left: 0, top: 0, right: 0, bottom: 0 };
+    let mut pid = 0;
+    // SAFETY: plain Win32 queries on the foreground window, checked to be ours.
+    let ours = unsafe {
+        let hwnd = GetForegroundWindow();
+        GetWindowThreadProcessId(hwnd, &mut pid);
+        pid == std::process::id()
+            && GetCursorPos(&mut at) != 0
+            && ScreenToClient(hwnd, &mut at) != 0
+            && GetClientRect(hwnd, &mut client) != 0
+    };
+    // SAFETY: a plain query of the left button.
+    let down = ours && menu_open && unsafe { GetAsyncKeyState(1) } < 0;
+    if larp_gpu::overlay::drag((at.x, at.y), (client.right, client.bottom), down)
+        && let Err(error) = std::fs::write(kept, larp_gpu::overlay::positions())
+    {
+        tracing::warn!(%error, "panels: their places could not be kept");
+    }
 }
 
 #[cfg(test)]

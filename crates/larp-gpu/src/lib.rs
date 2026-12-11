@@ -34,6 +34,7 @@ pub mod cpus;
 mod hostmem;
 pub mod postfx;
 pub mod ramguard;
+mod memwatch;
 mod poolheap;
 mod ownedslab;
 pub mod heapfeed;

@@ -292,6 +292,13 @@ pub fn run(
     // Keyboard driving and the vehicle camera auto-center switch (both opt-in).
     // SAFETY: the mapped title image; no title thread runs yet.
     unsafe { larp_hle::vehicle::install(&hash, image.base()) };
+    // Global illumination ultra: the reflections' three empty ranges guarded against a
+    // division by zero (GimzzyLarp V4.7, from Nerr 5.2; LARP_GI_ULTRA_FIX=0 leaves them).
+    // SAFETY: the image is mapped at its base and no title code runs yet.
+    unsafe { crate::gi_ultra::install(image.base(), image.info().size_of_image as usize) };
+    // Hair keeps its sun shadows with ray-traced local shadows low (GimzzyLarp V4.7, from larp
+    // frontier RC9; LARP_HAIR_TILE_SHADOWS=off leaves the title as it is). Bytes compared first.
+    crate::hair::install(image.base(), image.info().size_of_image as usize);
     let late = LateDlls {
         host: resolver.host.clone(),
         title_dir: title_dir.to_owned(),
@@ -866,7 +873,7 @@ pub fn menu_choices(exe: &Path, stream: Option<u64>, card: Option<u64>) -> (Opti
     let Ok(storage) = cfg.data_subdir(&format!("{:08X}/storage", title.id)) else { return (stream, card) };
     let settings = storage.with_file_name("settings.ini");
     let value = |key: &str| larp_hle::settings::menu_value(&settings, key);
-    let vars: [(&str, &'static str, fn(&str) -> Option<&'static str>); 18] = [
+    let vars: [(&str, &'static str, fn(&str) -> Option<&'static str>); 25] = [
         ("controls", "LARP_CONTROLS", |v| match v {
             "mnk" => Some("mnk"),
             "pad" => Some("pad"),
@@ -962,6 +969,22 @@ pub fn menu_choices(exe: &Path, stream: Option<u64>, card: Option<u64>) -> (Opti
             "midnight" => Some("midnight"),
             _ => None,
         }),
+        // F10 > Speed (GimzzyLarp V4.7): each one's default leaves its variable unset.
+        ("ram_saving", "LARP_RAM_GUARD", |v| match v {
+            "0" => Some("0"),
+            "1" => Some("1"),
+            _ => None,
+        }),
+        ("memory_warning", "LARP_MEMORY_WARNING", |v| (v == "0").then_some("0")),
+        ("driver_cache_open", "LARP_DRIVER_CACHE_OPEN", |v| (v == "0").then_some("0")),
+        ("small_buffers", "LARP_SMALL_BUFFERS_PLACED", |v| (v == "0").then_some("0")),
+        ("geometry_chunk", "LARP_GEOMETRY_CHUNK_MB", |v| match v {
+            "2" => Some("2"),
+            "4" => Some("4"),
+            _ => None,
+        }),
+        ("hair_shadows", "LARP_HAIR_TILE_SHADOWS", |v| (v == "0").then_some("off")),
+        ("gi_ultra_fix", "LARP_GI_ULTRA_FIX", |v| (v == "0").then_some("0")),
     ];
     for (key, var, to) in vars {
         if std::env::var_os(var).is_some() {

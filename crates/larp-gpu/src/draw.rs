@@ -4432,6 +4432,39 @@ impl State {
     /// Leaves out `CS_RayMiss` for opaque and transparent surfaces unless
     /// `LARP_RAYMISS_SKIP=0`, hardware ray tracing is active, or
     /// `LARP_AMBIENT_SPECULAR` handles reflection miss light. Water keeps `CS_RayMiss`.
+    /// The water reflections' temporal resolve (`CS_TemporalResolve2_Water`) takes the water
+    /// tiling's two records: four groups a tile at full resolution, one a tile at half. The
+    /// title dispatches it from the half-resolution record at either resolution, so at global
+    /// illumination ultra (which traces the water at the frame's size) it ran no group and the
+    /// water had no reflection. 64 bytes back where its traced reflection is as wide as what it
+    /// writes, which is its own test of full resolution. (GimzzyLarp V4.7, from Nerr 5.2 /
+    /// phys1ks; the other half is `gi_ultra.rs` in the front end.)
+    fn sr_water_resolve_back(&self, p: &HostPipeline) -> u64 {
+        const RESOLVE: &str = "9a33a94e28209a2f";
+        let Some(stage) = p.stages.first() else { return 0 };
+        if !stage.shader.hash.eq_ignore_ascii_case(RESOLVE) {
+            return 0;
+        }
+        let t = stage.translated();
+        let width = |offset: u32| -> Option<u64> {
+            let u = t.used.iter().find(|u| u.root == RootType::Table && u.slot == 1 && u.table_offset_dwords == offset)?;
+            let Some(&Root::Table(table)) = self.roots_ref(true).get(usize::from(u.slot)) else {
+                return None;
+            };
+            match crate::descriptor::view(table + u64::from(offset) * 4)? {
+                View::Shader(r, _) | View::Unordered(r, ..) => crate::resource::texture_width(r as This),
+                _ => None,
+            }
+        };
+        match (width(104), width(128)) {
+            (Some(traced), Some(written)) if traced == written => {
+                once!("water reflections: the temporal resolve at full resolution dispatched from its full-resolution record");
+                64
+            }
+            _ => 0,
+        }
+    }
+
     fn sky_miss_left_out(&self, p: &HostPipeline) -> bool {
         static SKIP: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
         let skip_enabled = *SKIP.get_or_init(|| std::env::var_os("LARP_RAYMISS_SKIP").is_none_or(|v| v != "0"));
@@ -7454,6 +7487,13 @@ impl State {
             once!("reflections' miss program left out for opaque and transparent surfaces (LARP_RAYMISS_SKIP=0 disables)");
             return false;
         }
+        // The water reflections' temporal resolve at full resolution (global illumination
+        // ultra): the record with four groups a tile, 64 bytes back (`sr_water_resolve_back`).
+        let arguments = if kind == DISPATCH && max == 1 && count.is_none() {
+            arguments.wrapping_sub(self.sr_water_resolve_back(p))
+        } else {
+            arguments
+        };
         if stride == 0 {
             why("zero command stride");
             return false;

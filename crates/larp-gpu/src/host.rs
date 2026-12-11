@@ -3413,6 +3413,7 @@ fn create() -> windows::core::Result<Host> {
             })?
         };
         crate::ramguard::start();
+        crate::memwatch::start(); // `LARP_MEMORY_WATCH`: memory figures when frames collapse; low memory and drive warnings
         let copy_fence: ID3D12Fence = device.CreateFence(0, D3D12_FENCE_FLAG_NONE)?;
         let tiles_fence: ID3D12Fence = device.CreateFence(0, D3D12_FENCE_FLAG_NONE)?;
         let event = CreateEventW(None, false, false, None)?;
@@ -13350,7 +13351,10 @@ impl HostList {
     /// a card of its own each of them crosses the bus.
     fn make_card_budget(&self) -> Option<ID3D12Resource> {
         self.list.cast::<ID3D12GraphicsCommandList2>().ok()?;
-        let buffer = host()?.uav_buffer(Pool::Bind, 256)?;
+        // A piece of a standing heap (GimzzyLarp V4.7): an allocation of its own held the
+        // calling thread for tens of ms now and then (Nerr, from koolaid). Zeroed by the list
+        // before its first clamp ([`HostList::zero_card_budget`]).
+        let buffer = host()?.uav_piece(Pool::Bind, 256)?;
         name(&buffer, || "indirect budget".to_owned());
         Some(buffer)
     }
@@ -18178,6 +18182,30 @@ impl Host {
                 None
             }
         }
+    }
+
+    /// A buffer as [`Host::uav_buffer`]'s, but a piece of a heap that stays
+    /// (`crate::heaps`) where there is room for one: for buffers made and let go
+    /// in play, where an allocation of their own now and then holds the calling
+    /// thread for tens of milliseconds. **Not zeroed** as a committed one is: the
+    /// caller writes every byte that is read. `LARP_SMALL_BUFFERS_PLACED=0`:
+    /// always committed, as before. (GimzzyLarp V4.7, from Nerr 5.2 / koolaid.)
+    #[track_caller]
+    pub(crate) fn uav_piece(&self, pool: Pool, size: u64) -> Option<ID3D12Resource> {
+        static PLACED: OnceLock<bool> = OnceLock::new();
+        if *PLACED.get_or_init(|| !std::env::var("LARP_SMALL_BUFFERS_PLACED").is_ok_and(|v| v.trim() == "0"))
+            && let Some(buffer) = crate::heaps::buffer(
+                &self.device,
+                crate::heaps::Kind::Card,
+                pool,
+                size,
+                D3D12_RESOURCE_STATE_COMMON,
+                D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS,
+            )
+        {
+            return Some(buffer);
+        }
+        self.uav_buffer(pool, size)
     }
 
     /// A device-local buffer shaders may write (unordered access) and indirect

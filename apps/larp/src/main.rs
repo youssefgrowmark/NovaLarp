@@ -7,6 +7,8 @@ mod advisor;
 mod agility;
 mod census;
 mod copyback;
+mod gi_ultra;
+mod hair;
 mod heap_events;
 mod hooks;
 mod host_name;
@@ -212,9 +214,34 @@ fn parse_budget_mb(value: &str) -> Result<u64, String> {
     }
 }
 
+/// Declares the process Per-Monitor V2 DPI aware (GimzzyLarp V4.7). A process that declares nothing
+/// is given a work area and monitor scaled down by Windows display scaling (125%, 150%), so the
+/// title's window was fitted to that and the desktop compositor stretched it back up: a blurry
+/// picture. The swap chain keeps the title's own output size either way. Whether it was set.
+#[cfg(windows)]
+fn dpi_aware() -> bool {
+    #[link(name = "user32")]
+    unsafe extern "system" {
+        fn SetProcessDpiAwarenessContext(context: isize) -> i32;
+    }
+    /// `DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2`.
+    const PER_MONITOR_V2: isize = -4;
+    // SAFETY: takes a constant context and touches nothing of ours.
+    unsafe { SetProcessDpiAwarenessContext(PER_MONITOR_V2) != 0 }
+}
+
+#[cfg(not(windows))]
+fn dpi_aware() -> bool {
+    false
+}
+
 fn main() -> Result<()> {
     agility::choose();
+    // Before any window: the title's window, its work area and the swap chain in the monitor's own
+    // pixels (`LARP_DPI_AWARE=0` leaves the process as Windows starts it).
+    let dpi = !std::env::var("LARP_DPI_AWARE").is_ok_and(|v| matches!(v.trim(), "0" | "off")) && dpi_aware();
     larp_core::logging::init();
+    tracing::info!(per_monitor_v2 = dpi, "start: DPI awareness (false: already set, as by the exe's compatibility setting, refused, or LARP_DPI_AWARE=0)");
     larp_tracy::thread_name("larp-main");
     larp_tracy::wait_for_profiler();
     let cli = Cli::parse();
