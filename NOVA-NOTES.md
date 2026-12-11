@@ -288,6 +288,40 @@ Not ported:
 - Gimzzy's own extras that its update text does not name (`LARP_GAME_LANGUAGE`,
   `LARP_HIDE_PIPELINE_BANNER`, pad merge, speckle filter colour, Gimzzy's car-reflection filter fix).
 
+## 16:10 output sizes from VODKA 0.5.5 (2026-12-11, sixth pass)
+
+Source: `Downloads\vodka-0.5.5\vodka-0.5.5` (VODKA PR #233). The title's own mode list is 16:9 only
+(3840x2160, 2560x1440, 1920x1080, 1664x936, 1280x720), so a 16:10 size needs patches before the title
+runs. VODKA makes them with VI-Ultrawide v0.1.9 by outcome (github.com/outcome/VI-Ultrawide), built in
+as the crate `larp-ultrawide`; Nova now vendors that crate as VODKA 0.5.5 has it, with one addition.
+
+- **Resolution** (`settings.ini` `resolution`, F10, `LARP_RESOLUTION`) gains `2560x1600`, `1920x1200`,
+  `1680x1050` and `1280x800` (`larp_game::settings::SIXTEEN_TEN`). VODKA's `3840x2400` is left out:
+  past 4K's render size it needs larger render-target heaps, which VODKA's capacities give and Nova's do not.
+- At start, for one of those sizes, `apps/larp` (`hooks.rs` `sixteen_ten_output`) writes VI-Ultrawide's
+  "hosted" patches into the mapped image: the title's mode table, the screen-size setter, the camera
+  aspect (3D and cutscenes), the UI projection, viewport and screen rectangle, the Series S UI-plane
+  target and FSR4 choice, the HUD and menus laid out at 4K proportions (3840x2400) and drawn back at
+  the output size, and the pause map and its cursor. `uw-options.ini` is not used.
+- Nova's addition: `larp_ultrawide::patch_hosted` writes them from Nova's own thread right after the image
+  is mapped, before any title thread. VODKA instead starts the crate's patcher thread, which searches memory
+  for the image, and waits for it at the first settings apply. Nova decides the UI pool and present size
+  right after mapping, so it cannot wait like that. Every expected byte is checked before anything is written.
+- The UI memory pool (`+0x247AD45` Series S / `+0x247AD4A` Series X) is sized for two UI-plane buffers at
+  VI-Ultrawide's UI size plus two at the output (`larp_game::settings::ui_plane`, the same sizes as VODKA's
+  back-buffer budget: 1920x1200 90 MiB, 2560x1600 104 MiB). The patches also lift the pool's leftover check.
+- If the patches cannot go in (another build, or different code at a site), the run uses the title's own
+  size inside the 16:10 one (1920x1200 → 1920x1080), with the pool sized for that. The same applies to a
+  16:10 size the title saved from an earlier run when this run has no patches for it (for example after
+  setting Resolution back to default): the settings layer puts the listed size in its place at every apply
+  (`larp_hle::settings::settle_output`, VODKA's `settle_output`).
+- Log lines: `resolution     1920x1200 (16:10): VI-Ultrawide's resolution, aspect and UI patches in (N) ...`
+  and `uw: patched the game in memory at ...`. A fallback logs `... not made (...)` or
+  `output WxH is not one of the title's sizes ...`.
+- Not tested in game yet. Nova's own mouse-on-map layer (`larp-hle/src/mapmouse.rs`, which VODKA does not
+  have) runs beside VI-Ultrawide's pause-map cursor patches. If the map cursor is off at 16:10, look there first.
+  Cost: 1920x1200 renders 11% more pixels than 1920x1080 (DLSS Quality: 1280x800 vs 1280x720).
+
 ## Building on another Windows PC
 
 1. Install **Visual Studio 2022 Build Tools** with the "Desktop development with C++" workload

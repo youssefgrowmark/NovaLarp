@@ -14,6 +14,8 @@ larp-loader.workspace = true
 larp-hle.workspace = true
 larp-shader = { workspace = true, features = ["host"] }
 larp-game.workspace = true
+# The 16:10 Resolution sizes' patches (`hooks.rs` `sixteen_ten_output`).
+larp-ultrawide.workspace = true
 # Only for the diagnostics build's counting allocator (`main.rs` `HEAP`).
 larp-gpu.workspace = true
 mimalloc.workspace = true

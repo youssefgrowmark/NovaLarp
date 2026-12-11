@@ -26,7 +26,7 @@ mod share;
 
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
 use larp_game::hooks::SettingsManager;
 use larp_game::settings::{BLOCK_SIZE, Kind, SETTINGS, Setting, Target, When, size, size_of};
@@ -738,7 +738,11 @@ pub fn load(path: PathBuf) {
     for o in opts.iter().filter(|o| matches!(o.def.target, Target::OutputSize { .. })) {
         if let Some(value) = o.written() {
             let (width, height) = size_of(value);
-            larp_gpu::set_present_size(width, height);
+            // A 16:10 size is the run's only once its patches are in:
+            // `apps/larp` gives the present size then ([`output_settled`]).
+            if !larp_game::settings::SIXTEEN_TEN.contains(&(width, height)) {
+                larp_gpu::set_present_size(width, height);
+            }
         }
         let given = match (&o.env, o.running) {
             (Some((_, v)), _) => format!("{} from {}", o.number(*v), o.def.env.unwrap_or_default()),
@@ -994,6 +998,74 @@ unsafe fn put(block: *mut u8, target: Target, v: f64) {
     }
 }
 
+/// The output size the title was patched for this run when it is one the
+/// title does not list (`apps/larp`: VI-Ultrawide's patches for a 16:10
+/// size), as width << 32 | height; 0 for none.
+static PATCHED_OUTPUT: AtomicU64 = AtomicU64::new(0);
+
+/// The title's own size put in place of an output it does not list and
+/// was not patched for ([`settle_output`]), from the run's first apply on.
+static FELL_BACK: Mutex<Option<(u32, u32)>> = Mutex::new(None);
+
+/// `apps/larp`, before the title runs, for a 16:10 Resolution: `size` is
+/// the run's output, the 16:10 size asked for when its patches went in
+/// (`patched`), else the title's own size inside it. That size is the one
+/// presented, and a 16:10 size reaching the title's settings without its
+/// patches is made the listed one ([`settle_output`]).
+pub fn output_settled(size: (u32, u32), patched: bool) {
+    if patched {
+        PATCHED_OUTPUT.store(u64::from(size.0) << 32 | u64::from(size.1), Ordering::Release);
+    }
+    larp_gpu::set_present_size(size.0, size.1);
+}
+
+/// Whether the title runs patched for a `w` x `h` output it does not list:
+/// VI-Ultrawide's 16:10 patches ([`output_settled`]) or Darner's native
+/// ultrawide profile (`larp_core::NATIVE_OUTPUT`).
+fn patched_for(w: u32, h: u32) -> bool {
+    PATCHED_OUTPUT.load(Ordering::Acquire) == u64::from(w) << 32 | u64::from(h)
+        || larp_core::NATIVE_OUTPUT.get() == Some(&(w, h))
+}
+
+/// The run's output size in `block`, read at its first apply: a size the
+/// title does not list (a 16:10 one asked for without its patches in, or
+/// one the title saved from a run that had them) would leave the title on
+/// one of its own modes while its frame resets build targets at the size
+/// asked for, so the listed size inside it takes its place, at this and
+/// every later apply (which would otherwise put ours back). VODKA 0.5.5's
+/// `settle_output`. Only the size: the UI plane and its pool stay as the
+/// start made them.
+///
+/// # Safety
+/// `block` must be a writable settings block of [`BLOCK_SIZE`] bytes.
+unsafe fn settle_output(block: *mut u8, first: bool) {
+    let Some((width_at, height_at)) = SETTINGS.iter().find_map(|d| match d.target {
+        Target::OutputSize { width_at, height_at } => Some((width_at, height_at)),
+        _ => None,
+    }) else {
+        return;
+    };
+    let mut fell = FELL_BACK.lock().unwrap_or_else(|e| e.into_inner());
+    // SAFETY: inside the block (the table), by the caller.
+    unsafe {
+        if first {
+            let (w, h) = (read(block, width_at, Kind::U32) as u32, read(block, height_at, Kind::U32) as u32);
+            if w != 0 && h != 0 && !larp_game::settings::title_lists(w, h) && !patched_for(w, h) {
+                let listed = larp_game::settings::listed_within(w, h);
+                println!(
+                    "resolution     output {w}x{h} is not one of the title's sizes and the title was not patched for it: {}x{} instead",
+                    listed.0, listed.1
+                );
+                *fell = Some(listed);
+            }
+        }
+        if let Some((w, h)) = *fell {
+            write(block, width_at, Kind::U32, f64::from(w));
+            write(block, height_at, Kind::U32, f64::from(h));
+        }
+    }
+}
+
 /// At the entry of `frame_settings_mgr_apply(manager, block, flag)`: our
 /// values into `block`, which the title is about to make current; the
 /// title's own values read from it first where ours are not in it.
@@ -1036,6 +1108,8 @@ pub unsafe fn applying(block: *mut u8) {
             }
         }
     }
+    // SAFETY: the caller's block, writable.
+    unsafe { settle_output(block, first) };
     // Sync effective frame-rate cap (30 / 40 / 60) into our sub-ms hybrid pacer floor.
     // SAFETY: `block` is the caller's valid `BLOCK_SIZE` settings block.
     let effective_fps = unsafe { read(block, 0x660, Kind::U32) as u32 };

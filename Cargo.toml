@@ -22,6 +22,8 @@ larp-pipeline = { path = "crates/larp-pipeline" }
 larp-game = { path = "crates/larp-game" }
 larp-simd = { path = "crates/larp-simd" }
 larp-tracy = { path = "crates/larp-tracy" }
+# VI-Ultrawide by outcome, vendored from VODKA 0.5.5: the 16:10 output patches.
+larp-ultrawide = { path = "crates/larp-ultrawide" }
 
 # External crates
 anyhow = "1.0.104"

@@ -210,6 +210,12 @@ pub fn run(
             unsafe { crate::hooks::ultrawide_output(&hash, image.base(), series_s, res, legacy)? };
             let _ = larp_core::NATIVE_OUTPUT.set(res);
             println!("resolution     native SDR display mode {}x{}", res.0, res.1);
+        } else if larp_game::settings::SIXTEEN_TEN.contains(&res) {
+            // VI-Ultrawide's 16:10 patches (VODKA 0.5.5), or the title's own
+            // size inside it when they cannot go in.
+            // SAFETY: the mapped image is live and no title thread has started.
+            let size = unsafe { crate::hooks::sixteen_ten_output(&hash, image.base(), series_s, res) };
+            larp_hle::settings::output_settled(size, size == res);
         } else {
             crate::hooks::ui_pool_for_resolution(&hash, image.base(), series_s, res);
         }

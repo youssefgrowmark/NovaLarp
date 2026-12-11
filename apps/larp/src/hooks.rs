@@ -107,6 +107,7 @@ pub fn audio_mix_unlock(blake3_hex: &str, base: usize) {
 /// surfaces plus two `w x h` RGBA8 64 KiB-tiled (`SW_64KB_D_X`, 128x128 px/tile)
 /// UI targets. The title asserts at `+0x247AF2D` that at most `0x1FFFFF` bytes
 /// remain unused in this pool (Issues #7 & #14).
+#[cfg_attr(not(test), allow(dead_code))]
 pub fn ui_pool_bytes_for(w: u32, h: u32) -> u32 {
     ui_pool_bytes_for_layout((3840, 2160), (w, h))
 }
@@ -244,7 +245,13 @@ pub unsafe fn ultrawide_output(hash: &str, base: usize, series_s: bool, output: 
 /// Patches the Series X (`+0x247AD4A`) and Series S (`+0x247AD45`) UI memory
 /// pool sizes in the retail build when a custom output resolution is requested,
 /// preventing the `+0x247AF2D` (`exit -2147483645`) assert at `System Init`.
-pub fn ui_pool_for_resolution(blake3_hex: &str, base: usize, series_s: bool, (w, h): (u32, u32)) {
+pub fn ui_pool_for_resolution(blake3_hex: &str, base: usize, series_s: bool, output: (u32, u32)) {
+    ui_pool_for_layout(blake3_hex, base, series_s, (3840, 2160), output);
+}
+
+/// [`ui_pool_for_resolution`] with the UI plane at `legacy` (its largest:
+/// VI-Ultrawide's UI size for a 16:10 output, `larp_game::settings::ui_plane`).
+fn ui_pool_for_layout(blake3_hex: &str, base: usize, series_s: bool, legacy: (u32, u32), (w, h): (u32, u32)) {
     const UI_POOL_X: usize = 0x0247_AD4A; // mov ecx, 0x04000000 (64 MiB)
     const UI_POOL_S: usize = 0x0247_AD45; // mov eax, 0x05200000 (82 MiB)
     if blake3_hex != RETAIL_BUILD {
@@ -254,7 +261,7 @@ pub fn ui_pool_for_resolution(blake3_hex: &str, base: usize, series_s: bool, (w,
     if (!series_s && (w, h) == (3840, 2160)) || (series_s && (w, h) == (1920, 1080)) {
         return;
     }
-    let pool = ui_pool_bytes_for(w, h);
+    let pool = ui_pool_bytes_for_layout(legacy, (w, h));
     let bytes = pool.to_le_bytes();
     let (rva, expected, replacement) = if series_s {
         (
@@ -289,9 +296,64 @@ pub fn ui_pool_for_resolution(blake3_hex: &str, base: usize, series_s: bool, (w,
     }
 }
 
+/// A 16:10 output (`larp_game::settings::SIXTEEN_TEN`), which the title's
+/// mode list lacks: VI-Ultrawide's resolution, aspect and UI patches at
+/// that size (`larp-ultrawide`, vendored from VODKA 0.5.5, as VODKA makes
+/// them for its own 16:10 Resolution sizes: no `uw-options.ini`, and the
+/// UI pool left to this layer), written now, then the UI memory pool sized
+/// for the UI plane they lay the interface out at. Returns the size the
+/// title runs at: `output`, or, when the patches did not go in (another
+/// build, or code that differs at one of their sites), the title's own
+/// size inside it, with the pool sized for that.
+///
+/// # Safety
+/// The title image is mapped at `base` and no title thread has started.
+pub unsafe fn sixteen_ten_output(blake3_hex: &str, base: usize, series_s: bool, output: (u32, u32)) -> (u32, u32) {
+    let (w, h) = output;
+    let listed = larp_game::settings::listed_within(w, h);
+    let made = if blake3_hex == RETAIL_BUILD {
+        larp_ultrawide::patch_hosted(base, output)
+    } else {
+        Err("not the retail build 1.0.2.1 they are for".to_owned())
+    };
+    match made {
+        Ok((count, with_ui)) => {
+            let ui = larp_game::settings::ui_plane(w, h);
+            ui_pool_for_layout(blake3_hex, base, series_s, ui, output);
+            tracing::info!(width = w, height = h, patches = count, ui_patches = with_ui, "resolution: 16:10 output patches in");
+            println!(
+                "resolution     {w}x{h} (16:10): VI-Ultrawide's resolution, aspect and UI patches in ({count}), the interface laid out at {}x{}{}",
+                ui.0,
+                ui.1,
+                if with_ui { "" } else { "; its HUD scale and menu patches left out (the game code differs there)" }
+            );
+            output
+        }
+        Err(e) => {
+            tracing::warn!(width = w, height = h, "resolution: 16:10 output patches not made: {e}");
+            println!(
+                "resolution     {w}x{h} (16:10) not made ({e}): {}x{}, the title's own size inside it",
+                listed.0, listed.1
+            );
+            ui_pool_for_resolution(blake3_hex, base, series_s, listed);
+            listed
+        }
+    }
+}
+
 #[cfg(test)]
 mod ui_pool_tests {
     use super::{SETTINGS_CAVE, settings_cave_bytes, ui_pool_bytes_for, ui_pool_bytes_for_layout};
+
+    #[test]
+    fn a_16_10_pool_holds_the_ui_plane_larp_ultrawide_lays_out() {
+        // VODKA 0.5.5's back-buffer budgets for the same sizes.
+        for ((w, h), pool) in [((2560, 1600), 0x0680_0000), ((1920, 1200), 0x05A0_0000), ((1680, 1050), 0x0580_0000), ((1280, 800), 0x0500_0000)] {
+            let ui = larp_game::settings::ui_plane(w, h);
+            assert_eq!(ui, larp_ultrawide::ui_size((w, h)), "{w}x{h}");
+            assert_eq!(ui_pool_bytes_for_layout(ui, (w, h)), pool, "{w}x{h}");
+        }
+    }
 
     #[test]
     fn settings_copy_reads_the_shared_hud_size() {

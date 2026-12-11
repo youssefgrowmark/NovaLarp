@@ -5,7 +5,7 @@ name: Build Nova
 
 on:
   push:
-    branches: [update-2026-12-11, gimzzy-4.7-port]
+    branches: [update-2026-12-11, gimzzy-4.7-port, sixteen-ten-output]
   workflow_dispatch:
 
 permissions:
@@ -68,6 +68,18 @@ jobs:
         continue-on-error: true
         shell: pwsh
         run: cargo test -p larp-game -- hooks
+
+      - name: Test larp-game output sizes
+        if: always()
+        continue-on-error: true
+        shell: pwsh
+        run: cargo test -p larp-game -- output_size_tests
+
+      - name: Test larp-ultrawide
+        if: always()
+        continue-on-error: true
+        shell: pwsh
+        run: cargo test -p larp-ultrawide
 
       - name: Test larp-gpu (changed modules)
         if: always()

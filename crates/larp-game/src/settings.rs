@@ -165,6 +165,61 @@ pub fn size_of(v: f64) -> (u32, u32) {
     ((n >> 16) as u32, (n & 0xFFFF) as u32)
 }
 
+/// The output sizes in the title's own mode list (retail 1.0.2.1's preset
+/// table at +0x615C0C0): every other size of the Resolution option needs
+/// patches before the title runs. 3440x1440 and 5120x1440 get Darner's
+/// native output profile (`apps/larp` hooks' `ultrawide_output`); the 16:10
+/// sizes ([`SIXTEEN_TEN`]) get VI-Ultrawide's resolution, aspect and UI
+/// patches (`larp-ultrawide`, from VODKA 0.5.5).
+pub const TITLE_SIZES: [(u32, u32); 5] = [
+    (3840, 2160),
+    (2560, 1440),
+    (1920, 1080),
+    (1664, 936),
+    (1280, 720),
+];
+
+/// The Resolution option's 16:10 sizes (VODKA 0.5.5, its PR #233), for
+/// which `apps/larp` makes VI-Ultrawide's patches. VODKA's 3840x2400 is
+/// left out: past 4K's render it needs larger render-target heaps, which
+/// VODKA's own capacities give and Nova's do not.
+pub const SIXTEEN_TEN: [(u32, u32); 4] = [(2560, 1600), (1920, 1200), (1680, 1050), (1280, 800)];
+
+/// Whether the title lists `(width, height)` itself ([`TITLE_SIZES`]).
+pub fn title_lists(width: u32, height: u32) -> bool {
+    TITLE_SIZES.contains(&(width, height))
+}
+
+/// The largest of the title's own sizes inside `width` x `height` (the
+/// smallest of them when none fits): what a 16:10 size falls back to when
+/// its patches are not in.
+pub fn listed_within(width: u32, height: u32) -> (u32, u32) {
+    TITLE_SIZES
+        .iter()
+        .copied()
+        .filter(|&(w, h)| w <= width && h <= height)
+        .max_by_key(|&(w, h)| u64::from(w) * u64::from(h))
+        .unwrap_or((1280, 720))
+}
+
+/// The largest the title's UI plane (its second set of back buffers) gets
+/// for a `width` x `height` output, for the UI memory pool: 3840x2160 for
+/// the sizes the title lists; for any other, the size VI-Ultrawide lays the
+/// UI out at (4K proportions: at least 3840x2160 both ways, so 3840x2400 at
+/// 16:10), which on Series S its patches size the plane's target to (the
+/// plane's `uiResolution` itself stays 3840x2160). VODKA 0.5.5's.
+pub fn ui_plane(width: u32, height: u32) -> (u32, u32) {
+    if width == 0 || height == 0 || title_lists(width, height) {
+        return (3840, 2160);
+    }
+    let (w, h) = (f64::from(width), f64::from(height));
+    let k = (2160.0 / h).max(3840.0 / w).max(1.0).min(16384.0 / w.max(h));
+    if (k - 1.0).abs() <= 1e-3 {
+        return (width, height);
+    }
+    ((w * k).round() as u32, (h * k).round() as u32)
+}
+
 /// When a changed value reaches the game.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum When {
@@ -340,15 +395,22 @@ pub const SETTINGS: &[Setting] = &[
         // becomes a listed one there, while the frame resets take the
         // setting as it is). rdev_init makes the window and the back
         // buffers at the config's size, once; nothing makes the back
-        // buffers again for a changed size.
+        // buffers again for a changed size. The ultrawide and 16:10 sizes
+        // are not in that list ([`TITLE_SIZES`]): `apps/larp` patches the
+        // title for them before it runs, or, failing that, the listed size
+        // inside a 16:10 one takes its place (`larp_hle` settings).
         target: Target::OutputSize { width_at: 0x654, height_at: 0x658 },
         choices: &[
             c("3840x2160", size(3840, 2160)),
             c("5120x1440", size(5120, 1440)),
             c("3440x1440", size(3440, 1440)),
+            c("2560x1600", size(2560, 1600)),
             c("2560x1440", size(2560, 1440)),
+            c("1920x1200", size(1920, 1200)),
             c("1920x1080", size(1920, 1080)),
+            c("1680x1050", size(1680, 1050)),
             c("1664x936", size(1664, 936)),
+            c("1280x800", size(1280, 800)),
             c("1280x720", size(1280, 720)),
         ],
         when: When::Start("the title makes its window and back buffers at this size once, at start"),
@@ -781,6 +843,46 @@ pub const SETTINGS: &[Setting] = &[
     untested("timecycle_quality", "Time-of-day quality", "Quality of the time-of-day effects.", 0x61c, Kind::I32, QUALITY, When::Now),
     untested("texture_level_bias", "Texture level bias", "Texture level bias added by hand (below 0 sharper, above 0 blurrier).", 0x620, Kind::F32, &[c("-2", -2.0), c("-1", -1.0), c("-0.5", -0.5), c("0", 0.0), c("0.5", 0.5), c("1", 1.0)], When::Now),
 ];
+
+#[cfg(test)]
+mod output_size_tests {
+    use super::{SETTINGS, SIXTEEN_TEN, TITLE_SIZES, Target, listed_within, size_of, title_lists, ui_plane};
+
+    #[test]
+    fn resolution_offers_the_titles_sizes_the_ultrawide_ones_and_16_10() {
+        let def = SETTINGS.iter().find(|s| s.key == "resolution").unwrap();
+        assert!(matches!(def.target, Target::OutputSize { .. }));
+        let sizes: Vec<_> = def.choices.iter().map(|c| size_of(c.value)).collect();
+        for size in TITLE_SIZES.iter().chain(&SIXTEEN_TEN).chain(&[(3440, 1440), (5120, 1440)]) {
+            assert!(sizes.contains(size), "{size:?} missing");
+        }
+        assert_eq!(sizes.len(), TITLE_SIZES.len() + SIXTEEN_TEN.len() + 2);
+        for c in def.choices {
+            let (w, h) = size_of(c.value);
+            assert_eq!(c.text, format!("{w}x{h}"));
+        }
+        assert!(SIXTEEN_TEN.iter().all(|&(w, h)| !title_lists(w, h) && w * 10 == h * 16));
+    }
+
+    #[test]
+    fn a_16_10_size_falls_back_to_the_listed_one_inside_it() {
+        assert_eq!(listed_within(2560, 1600), (2560, 1440));
+        assert_eq!(listed_within(1920, 1200), (1920, 1080));
+        assert_eq!(listed_within(1680, 1050), (1664, 936));
+        assert_eq!(listed_within(1280, 800), (1280, 720));
+        assert_eq!(listed_within(800, 600), (1280, 720));
+    }
+
+    #[test]
+    fn the_ui_plane_is_4k_for_listed_sizes_and_4k_proportions_for_16_10() {
+        assert_eq!(ui_plane(1920, 1080), (3840, 2160));
+        assert_eq!(ui_plane(0, 0), (3840, 2160));
+        assert_eq!(ui_plane(2560, 1600), (3840, 2400));
+        assert_eq!(ui_plane(1920, 1200), (3840, 2400));
+        assert_eq!(ui_plane(1680, 1050), (3840, 2400));
+        assert_eq!(ui_plane(1280, 800), (3840, 2400));
+    }
+}
 
 #[cfg(test)]
 mod picture_effect_tests {
