@@ -324,6 +324,14 @@ const ORDERED_VIEWS: &[u64] = include!("by_hash/ordered_views.rs");
 /// the driver refuses: with the entries.
 const EXCHANGED_ADDS: &[u64] = include!("by_hash/exchanged_adds.rs");
 
+/// Programs whose scalar buffer reads (`s_buffer_load_dword*`) of a table's SRV at an offset
+/// the code computes must stop at the title's view (`Lower::smem`): each such entry is taken
+/// as a slot alone (`HostShader::slot_views`), so the host binds a raw view with the title's
+/// bounds and D3D12 gives zero past it, as the console's range check does. Elsewhere the
+/// entry may be served from the whole-heap view (`BYTES_IN_HEAP`), which keeps the view's
+/// start but not its end. What the program reads past its view: with the entries.
+const BOUNDED_SCALAR_READS: &[u64] = include!("by_hash/bounded_scalar_reads.rs");
+
 /// The lowering details switched on for one program. The default switches nothing on.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub(super) struct Lowering {
@@ -343,6 +351,8 @@ pub(super) struct Lowering {
     pub ordered_views: bool,
     /// [`EXCHANGED_ADDS`].
     pub exchanged_adds: bool,
+    /// [`BOUNDED_SCALAR_READS`].
+    pub bounded_scalar_reads: bool,
     /// Table view containing a scalar unsigned UAV: user-data index and table dword.
     pub uint_buffer: Option<(u8, u32)>,
 }
@@ -362,6 +372,7 @@ fn lowering_of(h: u64) -> Lowering {
         own_barriers: OWN_BARRIERS.iter().find(|e| e.0 == h).map(|e| e.1),
         ordered_views: ORDERED_VIEWS.contains(&h),
         exchanged_adds: EXCHANGED_ADDS.contains(&h),
+        bounded_scalar_reads: BOUNDED_SCALAR_READS.contains(&h),
         // The shadow and raster classifiers access packed tile flags through R32_UINT.
         uint_buffer: matches!(h, 0x9991e29feaa26e3e | 0x67353810417f6c19 | 0x4e9b58cc637d9272)
             .then_some((4, 480)),
@@ -380,6 +391,7 @@ thread_local! {
             own_barriers: None,
             ordered_views: false,
             exchanged_adds: false,
+            bounded_scalar_reads: false,
             uint_buffer: None,
         }) };
 }
@@ -430,6 +442,38 @@ pub(super) fn stripped_gone(c: &Container) -> bool {
 
 fn stripped_gone_of(h: u64) -> bool {
     STRIPPED_GONE.contains(&h)
+}
+
+/// Programs of [`STRIPPED_GONE`] whose stripped forms also leave out the cautious half of the
+/// stall guard (`ir::loops_open`): the tiled shadow programs. With the cautious half they keep
+/// skips in front of regions that read lanes and loop, fall to the approximate local-waves form
+/// (each 32-lane half-wave deciding the console wave's wave-wide values on its own) and draw
+/// dark tile-sized blocks on clothes, foliage and fences that move with the camera. Every loop
+/// in the regions concerned ends on a scalar count whatever the lanes hold (four passes, a
+/// cascade's records, the set bits of a 32-bit mask), and their marks ([`STRIPPED_GONE`])
+/// already end every loop of a region for a wave with no lane left. Keyed by hash so that the
+/// water program the guard was written for (CS_TransmissionVolumetrics_Tiled, 5dc3b25986622949:
+/// dark 8 x 8 slabs without it) keeps it. Ported from VODKA 0.5.1 (`LOOPS_OPEN`, skuza,
+/// GPL-3.0-or-later); GimzzyLarp 4.5.2 names the same nine (`COUNTED_LOOPS`).
+const LOOPS_OPEN: &[u64] = &[
+    0xd7db57731ada919b, // CS_ShadowRenderTiledCascadesAlphaPPPC
+    0xb4b0427232707598, // CS_ShadowRenderTiledMiscHairPPPC
+    0xabd7a22106898c66, // CS_ShadowRenderTiledMiscHairAlphaPPPC
+    0xf133e35efed2a48a, // CS_ShadowRenderTiledCascadesAlphaCBPPPC
+    0x20b78ee12ecdb57d, // CS_ShadowRenderTiledCascadesCBPPPC
+    0xce79e9eba7ae0348, // CS_ShadowRenderTiledCascadesPPPC
+    0xfa0bd10a35bfef3c, // CS_ShadowRenderTiledMiscAlphaPPPC
+    0x922e1d0ee1e19a85, // CS_ShadowRenderTiledCascadesAlphaCB
+    0xbe6ce5d849d51127, // CS_ShadowRenderTiledCascadesCB
+];
+
+/// Whether the program in `c` is one of [`LOOPS_OPEN`].
+pub(super) fn loops_open(c: &Container) -> bool {
+    loops_open_of(hash(c))
+}
+
+fn loops_open_of(h: u64) -> bool {
+    LOOPS_OPEN.contains(&h)
 }
 
 /// The hash `c` is known by, as a number (its 16 hex digits).
@@ -510,7 +554,8 @@ pub fn rules_for(container: &[u8]) -> [u8; 32] {
     let l = lowering_of(h);
     if l != Lowering::default() {
         let Lowering {
-            alike, halves, batch, counted, chosen_samplers, own_barriers, ordered_views, exchanged_adds, uint_buffer,
+            alike, halves, batch, counted, chosen_samplers, own_barriers, ordered_views, exchanged_adds,
+            bounded_scalar_reads, uint_buffer,
         } = l;
         f.u64(4);
         for on in [alike, halves, batch, counted, chosen_samplers] {
@@ -530,6 +575,11 @@ pub fn rules_for(container: &[u8]) -> [u8; 32] {
             f.u64(u64::from(user_data));
             f.u32(dword);
         }
+        // Only when on, so that the digest of every program the list does not name stays as it
+        // was.
+        if bounded_scalar_reads {
+            f.u64(9);
+        }
         any = true;
     }
     if idle_lds_reads_of(h) {
@@ -538,6 +588,11 @@ pub fn rules_for(container: &[u8]) -> [u8; 32] {
     }
     if stripped_gone_of(h) {
         f.u64(6);
+        any = true;
+    }
+    // [`LOOPS_OPEN`] (tag 10)
+    if loops_open_of(h) {
+        f.u64(10);
         any = true;
     }
     // (tag 7)
@@ -609,7 +664,7 @@ mod tests {
     /// depend on the order.
     #[test]
     fn tables_name_each_program_once() {
-        let tables: [(&str, Vec<u64>); 13] = [
+        let tables: [(&str, Vec<u64>); 15] = [
             ("TABLE", TABLE.iter().map(|e| e.0).collect()),
             ("WHOLE", WHOLE.iter().map(|e| e.0).collect()),
             ("OWN_BARRIERS", OWN_BARRIERS.iter().map(|e| e.0).collect()),
@@ -621,7 +676,9 @@ mod tests {
             ("CHOSEN_SAMPLERS", CHOSEN_SAMPLERS.to_vec()),
             ("ORDERED_VIEWS", ORDERED_VIEWS.to_vec()),
             ("EXCHANGED_ADDS", EXCHANGED_ADDS.to_vec()),
+            ("BOUNDED_SCALAR_READS", BOUNDED_SCALAR_READS.to_vec()),
             ("STRIPPED_GONE", STRIPPED_GONE.to_vec()),
+            ("LOOPS_OPEN", LOOPS_OPEN.to_vec()),
             ("OPT_PASSES", OPT_PASSES.iter().map(|e| e.0).collect()),
         ];
         for (name, table) in tables {
@@ -647,5 +704,28 @@ mod tests {
             .map(|e| format!("{:016x}", e.0))
             .collect();
         assert!(both.is_empty(), "WHOLE (non-LanePairs) and STRIPPED_GONE both name {both:?}");
+    }
+
+    /// The decoration blur's two programs, and no other, read their table's SRV with bounds.
+    #[test]
+    fn bounded_scalar_reads_name_the_decoration_blur_only() {
+        for h in [0xfd67_a8f1_ed9d_bd52, 0x99c7_7b68_6a2d_332c] {
+            assert!(lowering_of(h).bounded_scalar_reads, "{h:016x}");
+        }
+        assert!(!lowering_of(0xfd67_a8f1_ed9d_bd53).bounded_scalar_reads);
+        assert_eq!(BOUNDED_SCALAR_READS.len(), 2);
+    }
+
+    /// [`LOOPS_OPEN`] only narrows [`STRIPPED_GONE`] (the guard's cautious half is left out
+    /// only where the marks are kept, `ir::gone_on`), and leaves the water program its guard.
+    #[test]
+    fn loops_open_is_nine_stripped_gone_shadow_programs_and_not_the_water() {
+        const WATER: u64 = 0x5dc3b25986622949; // CS_TransmissionVolumetrics_Tiled
+        assert_eq!(LOOPS_OPEN.len(), 9);
+        for &h in LOOPS_OPEN {
+            assert!(stripped_gone_of(h), "{h:#018x} is in LOOPS_OPEN but not in STRIPPED_GONE");
+        }
+        assert!(stripped_gone_of(WATER));
+        assert!(!loops_open_of(WATER));
     }
 }

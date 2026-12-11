@@ -541,15 +541,14 @@ pub(crate) fn may_place_cap(budget: u64) -> u64 {
 /// counted with the use: a load makes many copies between two looks.
 pub(crate) fn may_place(bytes: u64) -> bool {
     let Some(f) = figures() else { return true };
-    let may = f
-        .used
-        .saturating_add(PLACED_SINCE.load(Relaxed))
-        .saturating_add(bytes)
-        <= may_place_cap(f.budget);
-    if may {
-        PLACED_SINCE.fetch_add(bytes, Relaxed);
-    }
-    may
+    let cap = may_place_cap(f.budget);
+    // Checked and counted in one step: two threads cannot both take the last of the room
+    // (larp-amd PR 727, TibixDev; via GimzzyLarp 4.5.2).
+    PLACED_SINCE
+        .fetch_update(Relaxed, Relaxed, |since| {
+            (f.used.saturating_add(since).saturating_add(bytes) <= cap).then_some(since.saturating_add(bytes))
+        })
+        .is_ok()
 }
 
 /// Whether the host copies of the title's alias pool share memory as the

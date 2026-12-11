@@ -1145,6 +1145,46 @@ impl Readers {
 /// which differ only in what the attempts before found (`bad`, `ask`, `together`, `wavewise`),
 /// so made once and borrowed by each (each field is the [`Lower`] field of its name). A program
 /// that needs many attempts spent a large part of its lowering building these again for each.
+/// The DXIL output element for each hardware color export slot (`exp mrtN`). The console's
+/// export patches number a program's color exports densely over the targets its
+/// `CB_SHADER_MASK` enables (the first enabled target's export is `mrt0`, the second's `mrt1`,
+/// whatever the targets' own rows), where the signature names each by its row. The compact
+/// numbering is taken only when the exports are exactly `mrt0..mrtN-1` for the N enabled rows;
+/// a program that exports a strict subset of them keeps the direct numbering (row N for
+/// `mrtN`), as every program had before: such slots fit either, and an ambiguous program
+/// translates as it always did. Without the compact numbering, a pixel program writing rows 0
+/// and 2 put its second export in row 1: the mirror makeup's faces came out dark and glossy
+/// (larpcity/larp #3260 / #3259 by iPixzl, via VODKA 0.5.3).
+fn color_outputs(stage: &StageIo, outputs: &[SigElement], exports: &[Export]) -> [Option<usize>; 8] {
+    let mut direct = [None; 8];
+    let StageIo::Ps { cb_shader_mask, .. } = stage else {
+        return direct;
+    };
+    for (id, output) in outputs.iter().enumerate() {
+        if output.kind == 16
+            && let Some(row @ 0..=7) = output.row
+        {
+            direct[row as usize].get_or_insert(id);
+        }
+    }
+    let mut compact = [None; 8];
+    let mut count = 0;
+    for (row, id) in direct.iter().enumerate() {
+        if (cb_shader_mask >> (4 * row)) & 0xf != 0 {
+            let Some(id) = *id else { return direct };
+            compact[count] = Some(id);
+            count += 1;
+        }
+    }
+    let mut slots = 0u16;
+    for export in exports {
+        if let Target::Color(n @ 0..=7) = export.target {
+            slots |= 1 << n;
+        }
+    }
+    if slots == (1 << count) - 1 { compact } else { direct }
+}
+
 struct Fixed<'a> {
     phi_at: HashMap<Value, (usize, usize)>,
     readers: Readers,
@@ -1152,6 +1192,8 @@ struct Fixed<'a> {
     descriptors: HashMap<(Site, bool), &'a Source>,
     scalar: HashMap<Site, Address>,
     exports: HashMap<Site, &'a Export>,
+    /// DXIL output element per hardware color export slot ([`color_outputs`]).
+    color_outputs: [Option<usize>; 8],
     interps: HashMap<Site, &'a Interp>,
     def_block: HashMap<Value, usize>,
     round16: Vec<Option<u8>>,
@@ -1187,6 +1229,7 @@ impl<'a> Fixed<'a> {
                 .collect(),
             scalar: x.res.scalar.iter().copied().collect(),
             exports: x.io.exports.iter().map(|e| (e.site, e)).collect(),
+            color_outputs: color_outputs(&x.native.io, &x.outputs, &x.io.exports),
             interps: {
                 let mut m: HashMap<Site, &Interp> =
                     x.io.interps.iter().map(|(s, i)| (*s, i)).collect();
@@ -6417,6 +6460,120 @@ impl<'a> Lower<'a> {
         )
     }
 
+    /// Whether a rounding to a whole number ([`RCP_QUANTIZERS`]) reads the reciprocal `inst`
+    /// writes after at most [`RCP_QUANT_DEPTH`] float multiplies or adds ([`RCP_CARRIERS`]);
+    /// moves, selects and phis count none. Only there is a quotient one ULP off a whole step
+    /// off (the title's `ceil(w * rcp(w / 2))`); elsewhere it stays one ULP, which is not worth
+    /// [`Self::rcp_rounded`]'s cost in every shader. (larpcity/larp #3251, via GimzzyLarp
+    /// 4.5.1, GPL-3.0-or-later.)
+    // shortcut: not followed, so left one ULP off where the host is: float compares
+    // (`x * rcp(y) >= k` steps as `ceil` does), two carriers or more before the rounding, a
+    // clamp (`v_med3_f32`) before it, the reciprocal as `v_mac`/`v_fmac`'s accumulator, and a
+    // select with a modifier on either input.
+    fn rcp_quantized(&self, inst: &Inst) -> bool {
+        let p = self.x.p;
+        let r = &self.readers;
+        let mut best: HashMap<Value, u32> = HashMap::new();
+        let mut work: Vec<(Value, u32)> =
+            inst.writes.iter().filter(|w| matches!(w.0, Reg::V(_))).map(|w| (w.1, 0)).collect();
+        while let Some((val, depth)) = work.pop() {
+            if best.get(&val).is_some_and(|&d| d <= depth) {
+                continue;
+            }
+            best.insert(val, depth);
+            for &phi in r.phis.get(&val).into_iter().flatten() {
+                work.push((phi, depth));
+            }
+            for &(b, i) in r.insts.get(&val).into_iter().flatten() {
+                let u = &p.blocks[b].insts[i];
+                let operands = crate::ir::operand_reads(p, u);
+                let regs: Vec<Reg> = u
+                    .reads
+                    .iter()
+                    .filter(|rd| rd.1 == val && operands.contains(&rd.0))
+                    .map(|rd| rd.0)
+                    .collect();
+                if regs.is_empty() {
+                    continue;
+                }
+                if RCP_QUANTIZERS.contains(&u.name()) {
+                    return true;
+                }
+                let next = if is_type_neutral_passthrough(u, &regs) {
+                    depth
+                } else if RCP_CARRIERS.contains(&u.name()) && depth < RCP_QUANT_DEPTH {
+                    depth + 1
+                } else {
+                    continue;
+                };
+                for &(wr, w) in &u.writes {
+                    if matches!(wr, Reg::V(_) | Reg::S(_)) {
+                        work.push((w, next));
+                    }
+                }
+            }
+        }
+        false
+    }
+
+    /// `r`, the host's quotient `1 / a` (within a few ULP), moved to the reciprocal rounded
+    /// to nearest. With `a = ma * 2^i` and `r = mr * 2^j` (24-bit mantissas, the hidden bit
+    /// set), `ma * mr` is near 2^46 or 2^47, both multiples of 2^32, so its low 32 bits
+    /// taken as signed are `d`, the product's distance from that power of two, exactly. One
+    /// ULP of `r` moves `d` by `ma`, so `d / ma` (taken as `d` times `r` scaled to `1 / ma`,
+    /// powers of two only) estimates how many ULPs `r` is off; `r` steps back by that, rounded,
+    /// and one check then takes the last step: `r` is the rounded reciprocal where
+    /// `|2d| < ma` (never equal: `1 / a` is not a midpoint). The estimate is within a ULP even
+    /// when `r` sits across a power of two from the answer. `a` outside exponents 1..=251
+    /// (zero, denormals, infinities, NaN, and those whose reciprocal is near or below the
+    /// smallest normal, where the host may flush it) keeps the quotient as it is
+    /// ([`rcp_rounded_bits`] is the same on the CPU).
+    fn rcp_rounded(&mut self, a: V, r: V) -> V {
+        let c = self.cur;
+        let k = |l: &mut Self, v: u32| l.s.m.i32(v);
+        let ab = self.as_int(a);
+        let r0 = self.as_int(r);
+        let (frac, hidden) = (k(self, 0x7F_FFFF), k(self, 0x80_0000));
+        let (zero, one, k23, k255) = (k(self, 0), k(self, 1), k(self, 23), k(self, 255));
+        let ma = self.s.m.bin(c, Bin::And, ab, frac);
+        let ma = self.s.m.bin(c, Bin::Or, ma, hidden);
+        let e = self.s.m.bin(c, Bin::LShr, ab, k23);
+        let e = self.s.m.bin(c, Bin::And, e, k255);
+        let e1 = self.s.m.bin(c, Bin::Sub, e, one);
+        let top = k(self, RCP_EXP_MAX - 1);
+        let normal = self.s.m.cmp(c, pred::IULE, e1, top);
+        let mr = self.s.m.bin(c, Bin::And, r0, frac);
+        let mr = self.s.m.bin(c, Bin::Or, mr, hidden);
+        let d = self.s.m.bin(c, Bin::Mul, ma, mr);
+        // `1 / ma` = |r| * 2^(e - 127) * 2^-23; `a`'s exponent bits as a float are 2^(e - 127)
+        let (abs, exp) = (k(self, 0x7FFF_FFFF), k(self, 0x7F80_0000));
+        let inv = self.s.m.bin(c, Bin::And, r0, abs);
+        let inv = self.as_float(inv);
+        let scale = self.s.m.bin(c, Bin::And, ab, exp);
+        let scale = self.as_float(scale);
+        let inv = self.s.m.bin(c, Bin::Mul, inv, scale);
+        let ulp = self.s.m.f32(0x3400_0000);
+        let inv = self.s.m.bin(c, Bin::Mul, inv, ulp);
+        let df = self.s.m.cast(c, Cast::SiToFp, d, self.s.t.f32);
+        let off = self.s.m.bin(c, Bin::Mul, df, inv);
+        let off = self.unary(26, off);
+        let off = self.s.m.cast(c, Cast::FpToSi, off, self.s.t.i32);
+        let rb = self.s.m.bin(c, Bin::Sub, r0, off);
+        let mr = self.s.m.bin(c, Bin::And, rb, frac);
+        let mr = self.s.m.bin(c, Bin::Or, mr, hidden);
+        let d = self.s.m.bin(c, Bin::Mul, ma, mr);
+        let d2 = self.s.m.bin(c, Bin::Shl, d, one);
+        let nma = self.s.m.bin(c, Bin::Sub, zero, ma);
+        let high = self.s.m.cmp(c, pred::SGT, d2, ma);
+        let down = self.s.m.select(c, high, one, zero);
+        let rb = self.s.m.bin(c, Bin::Sub, rb, down);
+        let low = self.s.m.cmp(c, pred::SLT, d2, nma);
+        let up = self.s.m.select(c, low, one, zero);
+        let rb = self.s.m.bin(c, Bin::Add, rb, up);
+        let rb = self.s.m.select(c, normal, rb, r0);
+        self.as_float(rb)
+    }
+
     fn binary(&mut self, op: u32, a: V, b: V) -> V {
         self.s.op(
             self.cur,
@@ -10075,6 +10232,17 @@ impl<'a> Lower<'a> {
             return Ok(());
         }
         if matches!(kind, Some(u) if u.kind == ResourceType::Srv) {
+            // The console's range check gives zero for the bytes past the title's view; the
+            // whole-heap form of a table entry (`BYTES_IN_HEAP`) keeps the view's start but not
+            // its end. For the programs `by_hash::BOUNDED_SCALAR_READS` names (the mirror
+            // makeup's blur reads seven weight pairs, by a count from its constants, from a view
+            // of two), a read at an offset the code computes takes its entry as a slot alone:
+            // the host binds a raw view with the title's bounds, and D3D12 gives zero past it.
+            // A read at an offset fixed in the code keeps the heap form, as does every other
+            // program (larpcity/larp #3261, via VODKA 0.5.3).
+            if super::by_hash::current_lowering().bounded_scalar_reads && !matches!(addr, V::Const(_)) {
+                self.note_slot(src);
+            }
             let h = self.handle(site, src, false, (11, 0))?;
             // The bytes the host's raw view begins early by (`view_shift`).
             let shift = self.view_shift(src)?;
@@ -12464,9 +12632,23 @@ impl<'a> Lower<'a> {
             }
             "v_rcp_f32" | "v_rcp_iflag_f32" => {
                 // shortcut: the hardware reciprocal is approximate (1 ULP); this divides.
+                // The host's f32 divide is not exact either (D3D allows 2.5 ULP; NVIDIA's
+                // `1/x` is off by one ULP for some x). Where a rounding to a whole number reads
+                // the reciprocal soon after ([`Self::rcp_quantized`]) that ULP can be a whole
+                // step: the title takes `ceil(w * rcp(w / 2))` for a scale of 2, which one ULP
+                // high makes 3 (1/984 at a 1968 wide render): 4 x 4 squares in water, boat and
+                // glass reflections. There the quotient is corrected to the rounded reciprocal
+                // ([`Self::rcp_rounded`]; larpcity/larp #3251); about 1 in 90 of the title's
+                // reciprocals. `v_rcp_iflag_f32` is left as it is: its common use is the
+                // unsigned divide's estimate, which the divide corrects itself.
                 let a = f(self, 0)?;
                 let one = self.s.m.f32(1.0f32.to_bits());
                 let r = self.s.m.bin(c, Bin::SDiv, one, a);
+                let r = if inst.name() == "v_rcp_f32" && self.rcp_quantized(inst) {
+                    self.rcp_rounded(a, r)
+                } else {
+                    r
+                };
                 float(self, r)
             }
             "v_rsq_f32" | "v_sqrt_f32" | "v_log_f32" | "v_exp_f32" | "v_fract_f32"
@@ -16210,10 +16392,7 @@ impl<'a> Lower<'a> {
                 break;
             }
             let found = match e.target {
-                Target::Color(n) => outputs
-                    .iter()
-                    .position(|o| o.kind == 16 && o.row == Some(u32::from(n)))
-                    .map(|id| (id, ch)),
+                Target::Color(n) => self.color_outputs.get(usize::from(n)).and_then(|&id| id.map(|id| (id, ch))),
                 Target::Position(0) => by_kind(3).map(|id| (id, ch)),
                 Target::Depth => match ch {
                     0 => by_kind(17)
@@ -17081,6 +17260,124 @@ fn operand_has_reg(op: Operand, r: Reg) -> bool {
     }
 }
 
+/// The largest exponent field [`Lower::rcp_rounded`] corrects: above it the reciprocal is
+/// near or below the smallest normal, where a host that flushes denormals may return zero.
+const RCP_EXP_MAX: u32 = 251;
+
+/// Roundings to a whole number: a reciprocal they read soon after is corrected
+/// ([`Lower::rcp_quantized`]).
+const RCP_QUANTIZERS: &[&str] = &[
+    "v_ceil_f32",
+    "v_floor_f32",
+    "v_trunc_f32",
+    "v_rndne_f32",
+    "v_fract_f32",
+    "v_cvt_u32_f32",
+    "v_cvt_i32_f32",
+    "v_cvt_flr_i32_f32",
+    "v_cvt_rpi_i32_f32",
+];
+
+/// The most [`RCP_CARRIERS`] a reciprocal may pass through to a rounding and be corrected.
+const RCP_QUANT_DEPTH: u32 = 1;
+
+/// Float operations a reciprocal's error carries through on its way to a rounding.
+const RCP_CARRIERS: &[&str] = &[
+    "v_mul_f32",
+    "v_mul_legacy_f32",
+    "v_mac_f32",
+    "v_mac_legacy_f32",
+    "v_fmac_f32",
+    "v_fmac_legacy_f32",
+    "v_mad_f32",
+    "v_madak_f32",
+    "v_madmk_f32",
+    "v_mad_legacy_f32",
+    "v_fma_f32",
+    "v_fmaak_f32",
+    "v_fmamk_f32",
+    "v_fma_legacy_f32",
+    "v_add_f32",
+    "v_sub_f32",
+    "v_subrev_f32",
+    "v_min_f32",
+    "v_max_f32",
+];
+
+/// [`Lower::rcp_rounded`] on bits: `r` (near `1 / a`) moved to the rounded reciprocal.
+#[cfg(test)]
+fn rcp_rounded_bits(a: u32, r: u32) -> u32 {
+    let e = a >> 23 & 0xFF;
+    if !(1..=RCP_EXP_MAX).contains(&e) {
+        return r;
+    }
+    let ma = a & 0x7F_FFFF | 0x80_0000;
+    let d = ma.wrapping_mul(r & 0x7F_FFFF | 0x80_0000) as i32;
+    let inv = f32::from_bits(r & 0x7FFF_FFFF) * f32::from_bits(a & 0x7F80_0000) * f32::from_bits(0x3400_0000);
+    let off = (d as f32 * inv).round_ties_even() as i32;
+    let rb = r.wrapping_sub(off as u32);
+    let d2 = (ma.wrapping_mul(rb & 0x7F_FFFF | 0x80_0000) << 1) as i32;
+    let t = ma as i32;
+    rb.wrapping_sub(u32::from(d2 > t)).wrapping_add(u32::from(d2 < -t))
+}
+
+#[cfg(test)]
+mod rcp_tests {
+    use super::rcp_rounded_bits;
+
+    /// The rounded reciprocal, through f64: rounding twice is exact here (53 bits are more
+    /// than twice 24 and two).
+    fn rounded(a: f32) -> u32 {
+        ((1.0 / f64::from(a)) as f32).to_bits()
+    }
+
+    #[test]
+    fn a_quotient_a_few_ulps_off_is_moved_to_the_rounded_reciprocal() {
+        // The widths that went wrong (984: a 1968 wide render) and their neighbours, powers
+        // of two and their neighbours (where the reciprocal's ULP changes), the ends of the
+        // range, and a spread of others.
+        let mut values = vec![984.0f32, 992.0, 1000.0, 1.0, 2.0, 0.5, 3.0, 0.1, -7.3];
+        values.extend([1.0f32.next_up(), 2.0f32.next_down(), 2.0f32.next_up()]);
+        values.extend([f32::MIN_POSITIVE, f32::MIN_POSITIVE * 1.5, 2.0f32.powi(124) * 1.7]);
+        let mut x = 0x1234_5678u32;
+        for _ in 0..20_000 {
+            x ^= x << 13;
+            x ^= x >> 17;
+            x ^= x << 5;
+            let e = 1 + x % 251;
+            values.push(f32::from_bits(x & 0x807F_FFFF | e << 23));
+        }
+        for a in values {
+            let want = rounded(a);
+            // Every normal quotient within 2.5 ULP of `1 / a`, the ULP taken at `1 / a`
+            // (below a power of two that is half the one above, so up to 5 bit steps).
+            let exact = 1.0 / f64::from(a);
+            let ulp = f64::from_bits(exact.abs().to_bits() >> 52 << 52) / f64::from(1 << 23);
+            for off in -6i32..=6 {
+                let r = want.wrapping_add_signed(off);
+                let err = (f64::from(f32::from_bits(r)) - exact).abs();
+                if r & 0x7F80_0000 != 0 && err <= 2.5 * ulp {
+                    assert_eq!(rcp_rounded_bits(a.to_bits(), r), want, "1/{a:e}, {off} off");
+                }
+            }
+        }
+        assert_eq!(rcp_rounded_bits(984.0f32.to_bits(), 0x3A85_3409), 0x3A85_3408);
+        assert_eq!(rcp_rounded_bits(2.0f32.to_bits(), 0x3EFF_FFFB), 0x3F00_0000);
+    }
+
+    #[test]
+    fn zero_denormals_infinities_and_nans_keep_the_quotient() {
+        for a in [0.0f32, -0.0, 1e-40, f32::INFINITY, f32::NAN, 2.0f32.powi(125), f32::MAX] {
+            let r = (1.0 / a).to_bits();
+            assert_eq!(rcp_rounded_bits(a.to_bits(), r), r, "1/{a:e}");
+        }
+        // Just past the gate a quotient a step off stays off (its reciprocal is inexact).
+        let a = 1.5 * 2.0f32.powi(125);
+        let r = rounded(a) + 1;
+        assert_eq!(rcp_rounded_bits(a.to_bits(), r), r, "1/{a:e}, one off");
+    }
+}
+
 /// Whether `u` copies, selects, or applies type-neutral bitwise/lane-shuffle
 /// ops to `regs` without implying either float or integer interpretation on its
 /// own.
@@ -17564,6 +17861,7 @@ mod int_image_load_tests {
                 inputs: Vec::new(),
                 input_addr: 0,
                 db_shader_control: 0,
+                cb_shader_mask: 0,
                 patches: Vec::new(),
             },
             code: words.iter().flat_map(|w| w.to_le_bytes()).collect(),
@@ -17855,5 +18153,73 @@ mod walked_tests {
         }
         assert!(!super::user_zero_for(true, HwStage::Cs));
         assert!(!super::user_zero_for(false, HwStage::Cs));
+    }
+}
+
+#[cfg(test)]
+mod color_output_tests {
+    use super::*;
+
+    fn routes(rows: &[u32], cb_shader_mask: u32, slots: &[u8]) -> [Option<usize>; 8] {
+        let stage = StageIo::Ps { inputs: vec![], input_addr: 0, db_shader_control: 0, cb_shader_mask, patches: vec![] };
+        // A non-color element first, so that an element's id is not taken for a row.
+        let output = |kind, row: Option<u32>| SigElement {
+            name: String::new(),
+            index: row.unwrap_or(0),
+            kind,
+            comp: 9,
+            interp: 0,
+            row,
+            col: 0,
+            cols: 4,
+            usage: 0,
+            half: false,
+        };
+        let outputs: Vec<_> =
+            std::iter::once(output(17, None)).chain(rows.iter().map(|&row| output(16, Some(row)))).collect();
+        let exports: Vec<_> = slots
+            .iter()
+            .copied()
+            .map(Target::Color)
+            .chain([Target::Depth, Target::Null])
+            .map(|target| Export { site: (0, 0), target, values: [None; 4], compressed: false, done: false })
+            .collect();
+        color_outputs(&stage, &outputs, &exports)
+    }
+
+    #[test]
+    fn compact_and_direct_exports_for_every_target_mask() {
+        for mask in 0u16..256 {
+            // The signature and the exports in reverse order: only the slot and the target's
+            // row decide.
+            let rows: Vec<u32> = (0..8).rev().filter(|r| mask & (1 << r) != 0).collect();
+            let channels = rows.iter().fold(0, |m, r| m | (0x5 << (4 * r)));
+            let count = rows.len();
+            let dense: Vec<_> = (0..count as u8).rev().collect();
+            let direct: Vec<_> = rows.iter().map(|&row| row as u8).collect();
+            let compact_routes = routes(&rows, channels, &dense);
+            let direct_routes = routes(&rows, channels, &direct);
+            for (n, &row) in rows.iter().rev().enumerate() {
+                assert_eq!(compact_routes[n], Some(count - n), "compact {mask:#x}");
+                assert_eq!(direct_routes[row as usize], Some(count - n), "direct {mask:#x}");
+            }
+        }
+    }
+
+    #[test]
+    fn ambiguous_exports_keep_direct_rows() {
+        let rows = [0, 2, 4];
+        for (mask, slots) in [(0xf0f0f, &[0, 2][..]), (0xf000f0f, &[0, 1, 2])] {
+            let map = routes(&rows, mask, slots);
+            assert_eq!(map, [Some(1), None, Some(2), None, Some(3), None, None, None]);
+        }
+        // A dual-source program has two output semantics for one blended target.
+        assert_eq!(&routes(&[0, 1], 0xf, &[0, 1])[..2], &[Some(1), Some(2)]);
+    }
+
+    #[test]
+    fn repeated_exports_and_declared_but_disabled_rows() {
+        let map = routes(&[0, 1, 2, 3, 4], 0xf0f0f, &[2, 0, 1, 2]);
+        assert_eq!(&map[..3], &[Some(1), Some(3), Some(5)]);
     }
 }

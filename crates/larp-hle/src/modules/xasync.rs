@@ -64,25 +64,43 @@ impl Mode {
     }
 }
 
+/// A queued callback: a task queue's, or an async call's completion routine, read from its
+/// block before the call's status was published (larpcity/larp #5490).
+#[derive(Clone, Copy)]
+enum TaskCallback {
+    Queue(Callback),
+    Completion(CompletionRoutine),
+}
+
 /// A title callback and its context (addresses, so tasks can cross threads).
 #[derive(Clone, Copy)]
 struct Task {
     context: usize,
-    callback: usize,
+    callback: TaskCallback,
 }
 
 impl Task {
     fn new(context: *mut c_void, callback: Callback) -> Task {
         Task {
             context: context as usize,
-            callback: callback as usize,
+            callback: TaskCallback::Queue(callback),
+        }
+    }
+
+    /// A completion routine for `block`, as read from it before its status was published: the
+    /// block itself is not read again when the routine runs.
+    fn completion(block: *mut AsyncBlock, routine: CompletionRoutine) -> Task {
+        Task {
+            context: block as usize,
+            callback: TaskCallback::Completion(routine),
         }
     }
 
     fn run(self, canceled: bool) {
-        // SAFETY: built from a `Callback` in `new`.
-        let callback: Callback = unsafe { std::mem::transmute(self.callback) };
-        callback(self.context as *mut c_void, canceled);
+        match self.callback {
+            TaskCallback::Queue(callback) => callback(self.context as *mut c_void, canceled),
+            TaskCallback::Completion(routine) => routine(self.context as *mut AsyncBlock),
+        }
     }
 }
 
@@ -919,13 +937,6 @@ fn complete_with_context(
 }
 
 fn complete_call(call: Arc<Call>, block: *mut AsyncBlock, result: HRESULT, required_size: usize) {
-    extern "system" fn complete(block: *mut c_void, _canceled: bool) {
-        let block = block.cast::<AsyncBlock>();
-        // SAFETY: read before the status was published; see below.
-        if let Some(routine) = unsafe { (*block).callback } {
-            routine(block);
-        }
-    }
     if result == E_PENDING {
         return;
     }
@@ -936,11 +947,16 @@ fn complete_call(call: Arc<Call>, block: *mut AsyncBlock, result: HRESULT, requi
         }
         state.completing = true;
     }
-    // Read before publishing: once the status is set, the title may free
-    // the block.
+    // Read and kept before publishing: once the status is set (or `OP_CLEANUP` runs), the
+    // title may free or reuse the block and close its queue's handle. The routine is read from
+    // the block now, not when it runs, and the queue is held (larpcity/larp #5490, via VODKA
+    // 0.5.3).
     // SAFETY: a block in flight is valid; status stays `E_PENDING` until
     // published below.
-    let (handle, routine) = unsafe { ((*block).queue, (*block).callback) };
+    let (completion_queue, routine) = unsafe {
+        let routine = (*block).callback;
+        (routine.and_then(|_| queue((*block).queue)), routine)
+    };
     let (status, size) = words(block);
     let release_now = result < 0 || required_size == 0;
     if release_now {
@@ -970,9 +986,9 @@ fn complete_call(call: Arc<Call>, block: *mut AsyncBlock, result: HRESULT, requi
         state.done = true;
         call.finished.notify_all();
     }
-    if routine.is_some() {
-        let task = Task::new(block.cast(), complete);
-        match queue(handle) {
+    if let Some(routine) = routine {
+        let task = Task::completion(block, routine);
+        match completion_queue {
             Some(queue) if queue.submit(COMPLETION, 0, task) == S_OK => {}
             _ => task.run(true),
         }

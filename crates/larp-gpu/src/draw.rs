@@ -3910,11 +3910,34 @@ impl State {
         // frame.
         // shortcut: what the title writes into such buffers between lists
         // of one frame is seen a frame late.
-        static FRAME: AtomicU64 = AtomicU64::new(u64::MAX);
-        let frame = crate::frame::current();
-        if FRAME.swap(frame, Ordering::Relaxed) == frame {
-            return Some(gpu);
+        // The frame's stamp is published only once the pass has queued its refreshes, under a
+        // lock: a list recorded at the same time on another thread waits for it there instead
+        // of passing over it and drawing with views not yet refreshed (larpcity/larp #5504,
+        // via VODKA 0.5.3). A pass that leaves early publishes nothing (the next one runs it).
+        struct HeapPass<'a> {
+            completed: &'a AtomicU64,
+            stamp: u64,
+            _lock: std::sync::MutexGuard<'a, ()>,
         }
+        impl<'a> HeapPass<'a> {
+            fn begin(completed: &'a AtomicU64, lock: &'a std::sync::Mutex<()>, frame: u64) -> Option<Self> {
+                let stamp = frame.saturating_add(1);
+                if completed.load(Ordering::Acquire) >= stamp {
+                    return None;
+                }
+                let guard = lock.lock().unwrap_or_else(|e| e.into_inner());
+                (completed.load(Ordering::Relaxed) < stamp).then_some(Self { completed, stamp, _lock: guard })
+            }
+            fn finish(self) {
+                self.completed.store(self.stamp, Ordering::Release);
+            }
+        }
+        static FRAME: AtomicU64 = AtomicU64::new(0);
+        static WHOLE_PASS: std::sync::Mutex<()> = std::sync::Mutex::new(());
+        let frame = crate::frame::current();
+        let Some(pass) = HeapPass::begin(&FRAME, &WHOLE_PASS, frame) else {
+            return Some(gpu);
+        };
         let started = std::time::Instant::now();
         // Diagnostics: the pass is a phase of its own (`crate::vmcalls`).
         let _phase = crate::vmcalls::enter(crate::vmcalls::Phase::HeapPass);
@@ -4124,6 +4147,7 @@ impl State {
             }
             shadow.refresh(list, *from, to - from, Ask::sized(Who::HeapViews, to - from));
         }
+        pass.finish();
         let span_count = spans.len() as u64;
         crate::host::Reuse::reuse(&mut spans);
         self.scratch.heap_spans = spans;

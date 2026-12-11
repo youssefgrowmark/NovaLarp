@@ -112,6 +112,36 @@ fn raised(filter: u32, anisotropy: u32, at_least: u32) -> u32 {
     anisotropy.max(at_least).min(16)
 }
 
+/// The host's LOD bias for a console sampler's two (words 11 and 12): the title puts its
+/// upscaler's bias in the second (-1.58 at 2/3 scale, -2 at half), which was dropped, so
+/// textures were soft under an upscaler. The second is held to the console field's range and
+/// the sum to the host's; a second that is not a number adds nothing. Used only while
+/// `LARP_MIP_BIAS` is off (`crate::mip_bias::offsets`): that switch's offset stands in for the
+/// title's second bias, and the two would stack. (GimzzyLarp 4.5.2, as larp-frontier 6d88d32,
+/// after mythical; GPL-3.0-or-later.)
+fn level_bias(first: f32, second: f32) -> f32 {
+    let second = if second.is_nan() { 0.0 } else { second.clamp(-2.0, 1.9375) };
+    if second == 0.0 {
+        return first;
+    }
+    (first + second).clamp(-16.0, 15.99)
+}
+
+#[cfg(test)]
+mod level_bias_tests {
+    use super::level_bias;
+
+    #[test]
+    fn the_second_bias_is_added_within_its_range() {
+        assert_eq!(level_bias(0.0, 0.0), 0.0);
+        assert_eq!(level_bias(-0.5, -1.58), -0.5 - 1.58);
+        assert_eq!(level_bias(0.0, -9.0), -2.0);
+        assert_eq!(level_bias(0.0, 9.0), 1.9375);
+        assert_eq!(level_bias(1.0, f32::NAN), 1.0);
+        assert_eq!(level_bias(-15.5, -2.0), -16.0);
+    }
+}
+
 /// The console's sampler description (27 words): flags, magnification,
 /// minification, mip and depth filters, filter mode, three address modes,
 /// minimum and maximum LOD, LOD bias, secondary bias, anisotropy, its bias
@@ -126,7 +156,9 @@ pub(crate) fn console(words: &[u32; 27]) -> D3D12_SAMPLER_DESC {
         address: [words[6], words[7], words[8]],
         min_lod: f(9),
         max_lod: f(10),
-        bias: f(11),
+        // The title's second bias stands only where `LARP_MIP_BIAS` sets no offset of its own
+        // ([`level_bias`]).
+        bias: if crate::mip_bias::offsets() { f(11) } else { level_bias(f(11), f(12)) },
         anisotropy: words[13],
         compare: words[16],
         border: [f(17), f(18), f(19), f(20)],

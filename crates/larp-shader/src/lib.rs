@@ -17,6 +17,7 @@ pub mod native;
 pub mod resource;
 pub mod spill;
 pub mod structure;
+mod tile_alloc;
 
 pub use dxbc::{Container, FourCC, Part};
 pub use dxil::{DxilProgram, ShaderKind, XboxExtras};
@@ -92,6 +93,7 @@ pub fn sources() -> &'static [&'static str] {
         include_str!("resource.rs"),
         include_str!("spill.rs"),
         include_str!("structure.rs"),
+        include_str!("tile_alloc.rs"),
     ]
 }
 
@@ -124,4 +126,5 @@ pub const SWITCHES: &[&str] = &[
     "LARP_RDNA_FLOAT",
     "LARP_SHADER_LOOP_LIMIT",
     "LARP_SHADER_OPT",
+    "LARP_TILE_ALLOC_PATCH",
 ];

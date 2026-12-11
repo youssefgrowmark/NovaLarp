@@ -67,6 +67,8 @@ pub(crate) struct Shader {
     translated: OnceLock<Option<Translated>>,
     /// A pixel program's quad mask variant ([`Shader::quad_translated`]).
     quad: OnceLock<Option<Translated>>,
+    /// The translation without its replacement ([`Shader::unreplaced_translated`]).
+    unreplaced: OnceLock<Option<Translated>>,
     /// The indirect-light role of a compute program ([`crate::ambient`]), never cached on disk.
     pub(crate) ambient: Option<crate::ambient::Role>,
 }
@@ -119,6 +121,7 @@ fn shader_hashed(stage: &'static str, bytes: &[u8], full: blake3::Hash) -> Arc<S
                 container: bytes.to_vec(),
                 translated: OnceLock::new(),
                 quad: OnceLock::new(),
+                unreplaced: OnceLock::new(),
                 ambient: (stage == "compute").then(|| crate::ambient::role(bytes)).flatten(),
             })
         })
@@ -153,6 +156,45 @@ impl Translated {
 }
 
 impl Shader {
+    /// The translation without `shader_replace`, made on first use: only for a pipeline that
+    /// D3D12 refused with the replacement (a driver that refuses it, a stale or foreign
+    /// replacement), which is made again with this (`host::HostPipeline::new`; VODKA 0.5.2).
+    /// None for a program that does not translate (its replacement stood in for it).
+    pub(crate) fn unreplaced_translated(&self) -> Option<&Translated> {
+        if let Some(t) = self.unreplaced.get() {
+            return t.as_ref();
+        }
+        self.unreplaced_translated_slow()
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn unreplaced_translated_slow(&self) -> Option<&Translated> {
+        timed(&self.unreplaced, || {
+            if self.container.is_empty() {
+                return None;
+            }
+            let zone = larp_tracy::zone!("shader translation (without its replacement)", "{} {}", self.stage, self.hash);
+            let done = catch_translation(self.stage, &self.hash, false, || translate(&self.container, false));
+            drop(zone);
+            match done {
+                Ok(t) => {
+                    tracing::info!(stage = self.stage, hash = %self.hash, "shader: translated again without its replacement");
+                    Some(t)
+                }
+                Err(e) => {
+                    tracing::warn!(
+                        stage = self.stage,
+                        hash = %self.hash,
+                        error = %e,
+                        "shader: does not translate without its replacement either"
+                    );
+                    None
+                }
+            }
+        })
+    }
+
     /// The translation, made on first use; a shader that does not
     /// translate is logged once.
     pub(crate) fn translated(&self) -> Option<&Translated> {
@@ -398,6 +440,7 @@ pub(crate) fn quad_mask_stage(first: &Shader) -> Option<Arc<Shader>> {
         container: Vec::new(),
         translated,
         quad: OnceLock::new(),
+        unreplaced: OnceLock::new(),
         ambient: None,
     }))
 }
@@ -984,9 +1027,10 @@ pub(crate) extern "system" fn create_stream(
             return E_INVALIDARG;
         };
         if let Some(stage) = stage {
-            // SAFETY: a shader subobject has its bytecode at +8.
-            let code = unsafe { &*desc.stream.add(at + 8).cast::<Bytecode>() };
-            shaders.extend(copy(stage, code));
+            // SAFETY: a shader subobject has its bytecode at +8, which the title's stream
+            // need not align: read unaligned (larpcity/larp #5473, via VODKA 0.5.3).
+            let code = unsafe { desc.stream.add(at + 8).cast::<Bytecode>().read_unaligned() };
+            shaders.extend(copy(stage, &code));
         }
         // SAFETY: the subobject's data bytes, `data_size`, were checked above.
         unsafe {
@@ -1022,6 +1066,7 @@ mod created;
 pub(crate) mod host;
 mod make;
 mod manifest;
+mod roots;
 pub(crate) mod samplers;
 
 /// Has the blobs' writer append to the lists of the title's creations

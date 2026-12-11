@@ -1171,6 +1171,28 @@ pub(crate) fn with_gone<R>(on: bool, f: impl FnOnce() -> R) -> R {
     r
 }
 
+thread_local! {
+    /// See [`loops_open`].
+    static LOOPS_OPEN: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// Whether [`without_skips`] leaves out the cautious half of its stall guard for the program
+/// being translated, where it also keeps its left-out branches as marks ([`gone_on`]): for the
+/// programs `emit::by_hash::LOOPS_OPEN` names ([`with_loops_open`]). Others keep it, as the
+/// water program it was written for (CS_TransmissionVolumetrics_Tiled) needs. A skip in front
+/// of a loop that provably never ends for a wave with no lane is kept either way.
+pub(crate) fn loops_open() -> bool {
+    LOOPS_OPEN.get()
+}
+
+/// Runs `f` with [`loops_open`] for the program being translated on this thread.
+pub(crate) fn with_loops_open<R>(on: bool, f: impl FnOnce() -> R) -> R {
+    let before = LOOPS_OPEN.replace(on);
+    let r = f();
+    LOOPS_OPEN.set(before);
+    r
+}
+
 /// The natural loops of a reducible graph: per header, the blocks of its loop (the header,
 /// and every block that reaches one of its back edges without passing it).
 fn loops(blocks: &[Block]) -> Vec<(usize, Vec<bool>)> {
@@ -1671,8 +1693,10 @@ pub(crate) fn without_skips(p: &Program, deep: bool) -> Option<Program> {
         // A loop that provably never ends for a wave with no lane is always guarded. The
         // second test (a region that reads lanes and has any loop at all) is a cautious one
         // that also holds for loops bounded by scalar counters, which end on any wave; it is
-        // left out under `stall_guard_off`.
-        decided_cycle(start.clone()) || !stall_guard_off() && reads_lanes && any_cycle(start)
+        // left out under `stall_guard_off`, and for the programs whose marks end every loop for
+        // a wave with no lane left (`gone_on` together with `loops_open`).
+        let cautious = !stall_guard_off() && !(gone_on() && loops_open()) && reads_lanes;
+        decided_cycle(start.clone()) || cautious && any_cycle(start)
     };
     // The region a skip of `b` to `target` leaves out, if it is a pure skip.
     let skipped = |b: usize, target: usize, first: usize| -> Option<Vec<bool>> {

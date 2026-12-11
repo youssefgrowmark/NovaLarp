@@ -265,6 +265,8 @@ pub fn run(
     crate::hooks::stream_band_choice(&hash, image.base());
     crate::hooks::settings(&hash, image.base());
     crate::hooks::first_person(&hash, image.base());
+    // Fast turns keep their motion vectors (VODKA 0.5.3, larpcity/larp #3362).
+    crate::hooks::turn_limit(&hash, image.base());
     // The vignette, film grain and lens flare switches (F10), before the
     // title runs (LarpCity v1.3.1-rc.3).
     // SAFETY: the mapped title image; no title thread runs yet.

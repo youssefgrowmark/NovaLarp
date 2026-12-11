@@ -51,7 +51,7 @@ impl Cache {
         let looking = larp_tracy::zone!("cache: look up");
         let key = CacheKey::new(converter, input);
         let path = self.path_for(&key);
-        let found = path.is_file();
+        let found = kept(&path);
         drop(looking);
         if found {
             tracing::trace!(converter = converter.id(), key = %key.to_hex(), "cache: hit");
@@ -60,7 +60,7 @@ impl Cache {
         // Skip the registry on hits; coalesce only concurrent misses for this path.
         let flight = Flight::new(&path);
         let _guard = flight.lock().lock().unwrap_or_else(|e| e.into_inner());
-        if path.is_file() {
+        if kept(&path) {
             return Ok(path.clone());
         }
         let output = converter
@@ -88,7 +88,9 @@ impl Cache {
                 Err(e) => return Err(e.into()),
             }
         };
-        let written = file.write_all(&output);
+        // On disk before the name is given, so a system crash cannot leave the name over
+        // nothing (larpcity/larp #4355).
+        let written = file.write_all(&output).and_then(|()| file.sync_data());
         drop(file);
         let published = written.and_then(|()| std::fs::rename(&tmp, &path));
         if published.is_err() {
@@ -97,6 +99,12 @@ impl Cache {
         published?;
         Ok(path.clone())
     }
+}
+
+/// Whether `path` holds a kept output. An empty file is what a crash can leave of a write
+/// (larpcity/larp #4355, via GimzzyLarp 4.5.2): not an answer, converted again and replaced.
+fn kept(path: &Path) -> bool {
+    std::fs::metadata(path).is_ok_and(|m| m.is_file() && m.len() > 0)
 }
 
 type FlightMap = HashMap<PathBuf, Arc<Mutex<()>>>;
@@ -278,5 +286,23 @@ mod tests {
         let path = dir.0.get_or_convert(&converter, b"retry").unwrap();
         assert_eq!(std::fs::read(&path).unwrap(), b"retry");
         assert!(!flights().lock().unwrap().contains_key(&path));
+    }
+
+    #[test]
+    fn an_empty_file_a_crash_left_is_converted_again() {
+        let dir = TestDir::new();
+        let calls = AtomicUsize::new(0);
+        let converter = TestConverter(|input: &[u8]| {
+            calls.fetch_add(1, Ordering::Relaxed);
+            Ok(input.to_vec())
+        });
+        let path = dir.0.path_for(&CacheKey::new(&converter, b"emptied"));
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(&path, b"").unwrap();
+        let got = dir.0.get_or_convert(&converter, b"emptied").unwrap();
+        assert_eq!(std::fs::read(&got).unwrap(), b"emptied");
+        assert_eq!(calls.load(Ordering::Relaxed), 1);
+        dir.0.get_or_convert(&converter, b"emptied").unwrap();
+        assert_eq!(calls.load(Ordering::Relaxed), 1, "kept once written");
     }
 }

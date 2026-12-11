@@ -124,6 +124,7 @@ impl<'a> Lower<'a> {
         let gate = self.begin_guarded(guard);
         let c = self.cur;
         let valid = self.ray_valid(tmin, tmax, origin, direction);
+        let tmin = self.traced_tmin(tmin);
         let (trace, walk, done, join) =
             (self.s.m.new_block(), self.s.m.new_block(), self.s.m.new_block(), self.s.m.new_block());
         self.s.m.terminate(c, Term::CondBr(valid, trace, join));
@@ -207,6 +208,19 @@ impl<'a> Lower<'a> {
         valid
     }
 
+    /// The `tmin` a trace is given: at least +0. A negative or denormal one makes an invalid
+    /// ray on the host (mythical d639ce9, via GimzzyLarp 4.5.2). Decided on the bits, so a host
+    /// that flushes denormals in compares does the same; asked after [`Self::ray_valid`], which
+    /// sees the title's own value.
+    fn traced_tmin(&mut self, tmin: V) -> V {
+        let c = self.cur;
+        let bits = self.s.m.cast(c, Cast::Bitcast, tmin, self.s.t.i32);
+        let least = self.s.m.i32(0x0080_0000);
+        let low = self.s.m.cmp(c, pred::SLT, bits, least);
+        let zero = self.s.m.f32(0);
+        self.s.m.select(c, low, zero, tmin)
+    }
+
     /// The root parameter slot and table dword of the structure view the scalar load at
     /// `offset` reads (as `Self::view_address` takes it).
     fn rtas_view(&mut self, offset: usize) -> Result<(u8, u32), Why> {
@@ -236,6 +250,7 @@ impl<'a> Lower<'a> {
         let flags = self.s.m.i32(site.flags | RAY_FLAG_SKIP_PROCEDURAL_PRIMITIVES);
         let rq = self.s.op(c, "allocateRayQuery", Attr::NoUnwind, i32t, 178, &[flags]);
         let valid = self.ray_valid(tmin, tmax, origin, direction);
+        let tmin = self.traced_tmin(tmin);
         let traced = match guard {
             Some(g) => self.s.m.bin(c, Bin::And, g, valid),
             None => valid,

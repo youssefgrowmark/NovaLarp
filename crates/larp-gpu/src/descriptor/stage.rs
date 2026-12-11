@@ -268,6 +268,9 @@ unsafe impl Sync for Staged {}
 impl Drop for Staged {
     fn drop(&mut self) {
         if let Some(heap) = heap() {
+            // No slot waits for its next view still naming a resource released here
+            // (larpcity/larp #5145, via GimzzyLarp 4.5.2).
+            super::host::null_view(cpu(heap, self.slot));
             heap.free.lock().unwrap_or_else(|e| e.into_inner()).push(self.slot);
         }
         // A running submission may still read it.
@@ -468,6 +471,8 @@ impl Drop for Ended {
         {
             for &slot in &slots {
                 heap.framed[slot as usize].store(std::ptr::null_mut(), Relaxed);
+                // (larpcity/larp #5145: as in `Staged`'s drop.)
+                super::host::null_view(cpu(heap, slot));
             }
             heap.free.lock().unwrap_or_else(|e| e.into_inner()).extend(slots);
         }

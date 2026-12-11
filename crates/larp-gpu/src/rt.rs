@@ -1132,6 +1132,11 @@ struct Structure {
     top: bool,
     /// Built with `ALLOW_UPDATE`.
     updatable: bool,
+    /// The build flags it was built with (without `PERFORM_UPDATE`), and a signature of its
+    /// geometry or instance layout ([`geom_signature`]): an in-place update must match both
+    /// ([`update_compatible`]; larpcity/larp #5464).
+    build_flags: u32,
+    geom_sig: u64,
     /// A top level: the bottom levels alive when it was built (what its instances may name).
     holds: Option<Arc<Holds>>,
     /// A bottom level's copy of its positions, a top level's instance
@@ -2698,6 +2703,7 @@ pub(crate) fn copied(list: usize, dest: u64, source: u64, mode: u32) {
             return;
         };
         let (from_gpu, top, holds) = (from.gpu, from.top, from.holds.clone());
+        let (build_flags, geom_sig) = (from.build_flags, from.geom_sig);
         // A compacted structure takes updates as its source did (D3D12 keeps in it what an
         // update needs while ALLOW_UPDATE is set, and an update's output needs its input's
         // bytes: the title updates it in place, in the range of the compacted size) and is not
@@ -2793,6 +2799,8 @@ pub(crate) fn copied(list: usize, dest: u64, source: u64, mode: u32) {
                 span,
                 top,
                 updatable,
+                build_flags,
+                geom_sig,
                 holds,
                 range,
                 ranges,
@@ -3692,15 +3700,19 @@ fn record_jobs(ready: &Ready, l: &HostList, mut jobs: Vec<Job>, rehydrate: bool)
                 continue;
             }
             // The structure mapped there now (its level, whether it takes updates, its size,
-            // buffer and address, its range of a slab): the map is not locked over the host's
-            // calls below.
-            let mapped = map_read()
-                .as_ref()
-                .and_then(|m| m.get(&job.dest))
-                .map(|s| (s.top, s.updatable, s.size, s.resource.clone(), s.gpu, s.lease.clone()));
+            // buffer and address, its range of a slab, and the flags and geometry signature it
+            // was built with): the map is not locked over the host's calls below.
+            let mapped = map_read().as_ref().and_then(|m| m.get(&job.dest)).map(|s| {
+                (s.top, s.updatable, s.size, s.resource.clone(), s.gpu, s.lease.clone(), s.build_flags, s.geom_sig)
+            });
             let mut flags = job.flags;
+            let geom_sig = geom_signature(job.top, job.count, &job.geometries);
             let update = flags & 0x20 != 0;
-            if update && !mapped.as_ref().is_some_and(|s| s.0 == job.top && s.1) {
+            // An update in place only of a structure built with the same flags and geometry
+            // layout (D3D12's rule; larpcity/larp #5464, via VODKA 0.5.3): else a full build.
+            if update
+                && !mapped.as_ref().is_some_and(|s| update_compatible((s.0, s.1, s.6, s.7), job.top, flags, geom_sig))
+            {
                 C[C_UPDATE_WITHOUT].fetch_add(1, Ordering::Relaxed);
                 flags &= !0x20;
             }
@@ -3825,8 +3837,12 @@ fn record_jobs(ready: &Ready, l: &HostList, mut jobs: Vec<Job>, rehydrate: bool)
             if updating && m.get(&job.dest).is_some_and(Structure::resized) {
                 C[C_UPDATE_RESIZED].fetch_add(1, Ordering::Relaxed);
             }
-            let (compacted, updated) =
-                if updating { (m.get(&job.dest).and_then(|s| s.compacted.clone()), slot) } else { (slot, None) };
+            let (compacted, updated, prev_compactable) = if updating {
+                let prev = m.get(&job.dest);
+                (prev.and_then(|s| s.compacted.clone()), slot, prev.is_some_and(|s| s.compactable))
+            } else {
+                (slot, None, false)
+            };
             put(
                 m,
                 job.dest,
@@ -3838,10 +3854,12 @@ fn record_jobs(ready: &Ready, l: &HostList, mut jobs: Vec<Job>, rehydrate: bool)
                     span,
                     top: job.top,
                     updatable: flags & 0x1 != 0,
+                    build_flags: flags & !0x20,
+                    geom_sig,
                     holds,
                     range,
                     ranges,
-                    compactable,
+                    compactable: compactable_after_build(flags, updating, prev_compactable),
                     compacted,
                     updated,
                 },
@@ -5783,5 +5801,78 @@ mod live_parts_tests {
         assert!(super::pool().is_some());
         assert!(super::counters().is_some());
         assert!(!super::active());
+    }
+}
+
+/// Whether a standing structure, `(top, updatable, build_flags, geom_sig)`, may be updated in
+/// place by a build of level `top` with `flags` and geometry signature `geom_sig`: D3D12 asks an
+/// update to keep the level, the flags it was built with (but `PERFORM_UPDATE`) and the layout
+/// of its geometry (larpcity/larp #5464, via VODKA 0.5.3). Else the build is a full one.
+fn update_compatible(existing: (bool, bool, u32, u64), top: bool, flags: u32, geom_sig: u64) -> bool {
+    let mask = !0x20;
+    existing.0 == top && existing.1 && (existing.2 & mask) == (flags & mask) && existing.3 == geom_sig
+}
+
+/// A signature of a structure's geometry layout (a bottom level's kinds, flags, formats and
+/// counts) or instance count (a top level's), for [`update_compatible`] (larpcity/larp #5464).
+/// Not the data: an update may move vertices, not change how many there are.
+fn geom_signature(top: bool, count: u32, geometries: &[D3D12_RAYTRACING_GEOMETRY_DESC]) -> u64 {
+    use std::hash::{Hash, Hasher};
+    let mut h = std::collections::hash_map::DefaultHasher::new();
+    top.hash(&mut h);
+    count.hash(&mut h);
+    if !top {
+        geometries.len().hash(&mut h);
+        for d in geometries {
+            d.Type.0.hash(&mut h);
+            d.Flags.0.hash(&mut h);
+            if d.Type == D3D12_RAYTRACING_GEOMETRY_TYPE_TRIANGLES {
+                // SAFETY: `d.Type` says the union holds triangles.
+                let t = unsafe { d.Anonymous.Triangles };
+                t.VertexFormat.0.hash(&mut h);
+                t.VertexCount.hash(&mut h);
+                t.IndexFormat.0.hash(&mut h);
+                t.IndexCount.hash(&mut h);
+                (t.Transform3x4 != 0).hash(&mut h);
+            } else if d.Type == D3D12_RAYTRACING_GEOMETRY_TYPE_PROCEDURAL_PRIMITIVE_AABBS {
+                // SAFETY: `d.Type` says the union holds boxes.
+                let a = unsafe { d.Anonymous.AABBs };
+                a.AABBCount.hash(&mut h);
+            }
+        }
+    }
+    h.finish()
+}
+
+/// Whether a structure is compactable after a build with `flags`: a full build when built with
+/// `ALLOW_COMPACTION`; an update in place stays as compactable as the structure it updates,
+/// whether its call carries the flag or not. Else the title's later compaction copy of it is
+/// refused as unflagged and made as a full-size clone, larger than its range: objects that
+/// went missing when shot or crashed (VODKA 0.5.2, #158 / #66).
+fn compactable_after_build(flags: u32, updating: bool, prev_compactable: bool) -> bool {
+    flags & ALLOW_COMPACTION != 0 || (updating && prev_compactable)
+}
+
+#[cfg(test)]
+mod update_tests {
+    use super::{ALLOW_COMPACTION, compactable_after_build, update_compatible};
+
+    #[test]
+    fn an_update_keeps_the_compactability_of_what_it_updates() {
+        assert!(compactable_after_build(ALLOW_COMPACTION, false, false));
+        assert!(compactable_after_build(0, true, true));
+        assert!(!compactable_after_build(0, true, false));
+        assert!(!compactable_after_build(0, false, true));
+    }
+
+    #[test]
+    fn an_update_in_place_needs_the_same_level_flags_and_layout() {
+        let built = (false, true, 0x1 | ALLOW_COMPACTION, 7);
+        assert!(update_compatible(built, false, 0x1 | ALLOW_COMPACTION | 0x20, 7));
+        // another level, not built for updates, other flags, other geometry
+        assert!(!update_compatible(built, true, 0x1 | ALLOW_COMPACTION | 0x20, 7));
+        assert!(!update_compatible((false, false, 0x1, 7), false, 0x1 | 0x20, 7));
+        assert!(!update_compatible(built, false, 0x1 | 0x20, 7));
+        assert!(!update_compatible(built, false, 0x1 | ALLOW_COMPACTION | 0x20, 8));
     }
 }

@@ -1,6 +1,9 @@
 //! `LARP_MIP_BIAS`: an opt-in texture LOD bias added to the samplers the title
 //! makes (`CreateSampler` and `CreateSamplerX`), off by default. Unset or
-//! empty: the title's own bias, the descriptor untouched.
+//! empty: the title's own bias, the descriptor untouched; for a console
+//! sampler that is its two biases together, the second being the title's
+//! upscaler bias (`crate::sampler::console`). Set, its offset stands in for
+//! that second bias, which is then left out (the two would stack).
 //!
 //! - `auto`: NVIDIA's advice for DLSS (Programming Guide 3.5, `DlssMipLevelBias
 //!   = NativeBias + log2(render width / display width) - 1.0`): the title's
@@ -11,8 +14,8 @@
 //! - a number (`-1.5`, `0.5`): that offset.
 //!
 //! The offset is added to the title's incoming `desc.MipLODBias` (so it stacks
-//! on top of any in-game `manual_mip_bias` or title upscaler bias already
-//! written into the descriptor) and the sum is clamped to the D3D12 range.
+//! on top of any in-game `manual_mip_bias` already written into the
+//! descriptor) and the sum is clamped to the D3D12 range.
 //! Kept as the title made them: comparison samplers, minimum and maximum
 //! reduction samplers, samplers whose LOD range is flat (no mip filter, or
 //! `min_lod >= max_lod`), and point samplers (point minification and
@@ -75,6 +78,13 @@ pub(crate) fn parse(value: &str) -> Mode {
 fn mode() -> Mode {
     static MODE: OnceLock<Mode> = OnceLock::new();
     *MODE.get_or_init(|| std::env::var(SWITCH).map_or(Mode::Off, |v| parse(&v)))
+}
+
+/// Whether `LARP_MIP_BIAS` sets an offset of its own (any mode but off). Its offset then stands
+/// in for the title's second (upscaler) bias, which `crate::sampler::console` leaves out so the
+/// two do not stack; with the switch off the title's own two biases stand.
+pub(crate) fn offsets() -> bool {
+    mode() != Mode::Off
 }
 
 /// Updates the render-to-display width ratio used by `LARP_MIP_BIAS=auto`

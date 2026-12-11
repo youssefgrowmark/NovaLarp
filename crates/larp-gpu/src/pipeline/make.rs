@@ -689,6 +689,69 @@ fn keep_graphics_pipelines() -> bool {
     KEEP_GRAPHICS_PIPELINES.get().copied().unwrap_or(false)
 }
 
+/// The workers that keep compiling while memory is low ([`wait_for_memory_headroom`]).
+const THROTTLED_WORKERS: usize = 2;
+/// Free physical memory or commit under which the other workers wait.
+const MEMORY_LOW_BYTES: u64 = 2 << 30;
+/// Free physical memory and commit both over which they go on again.
+const MEMORY_RESUME_BYTES: u64 = 3 << 30;
+
+/// Whether the bulk compile runs: the title held at its menu ([`HOLD`]) or at a load's
+/// phases ([`AT_PHASES`]).
+fn bulk_building() -> bool {
+    HOLD.load(Ordering::Relaxed) || AT_PHASES.load(Ordering::Relaxed)
+}
+
+/// Free physical memory and free commit (`ullAvailPhys`, `ullAvailPageFile`), if known.
+fn memory_headroom() -> Option<(u64, u64)> {
+    use windows_sys::Win32::System::SystemInformation::{GlobalMemoryStatusEx, MEMORYSTATUSEX};
+    // SAFETY: zeroed struct with `dwLength` set to its size.
+    let mut m: MEMORYSTATUSEX = unsafe { std::mem::zeroed() };
+    m.dwLength = size_of::<MEMORYSTATUSEX>() as u32;
+    // SAFETY: a writable MEMORYSTATUSEX of the size given.
+    (unsafe { GlobalMemoryStatusEx(&mut m) } != 0).then_some((m.ullAvailPhys, m.ullAvailPageFile))
+}
+
+/// During the bulk compile, worker `worker` (from the third on) waits while free physical
+/// memory or free commit is under [`MEMORY_LOW_BYTES`], until both are over
+/// [`MEMORY_RESUME_BYTES`] or the bulk compile ends: each driver compile takes 0.4-0.6 GB, and
+/// on a 16 GB PC four at once with the title loading could push the system into the pagefile
+/// (VODKA 0.5.4, its issues #129 / #239 and PR #209). Called before the worker takes work, so a
+/// waiting worker holds no pipeline. Checked every eighth time while memory is fine.
+fn wait_for_memory_headroom(worker: usize) {
+    static CHECKS: AtomicU64 = AtomicU64::new(0);
+    static THROTTLED: AtomicBool = AtomicBool::new(false);
+    static WARNED: AtomicBool = AtomicBool::new(false);
+    if worker < THROTTLED_WORKERS || !bulk_building() {
+        return;
+    }
+    let already = THROTTLED.load(Ordering::Relaxed);
+    if !already && !CHECKS.fetch_add(1, Ordering::Relaxed).is_multiple_of(8) {
+        return;
+    }
+    let Some((mut phys, mut commit)) = memory_headroom() else { return };
+    if !already && phys >= MEMORY_LOW_BYTES && commit >= MEMORY_LOW_BYTES {
+        return;
+    }
+    THROTTLED.store(true, Ordering::Relaxed);
+    if !WARNED.swap(true, Ordering::Relaxed) {
+        tracing::warn!(
+            avail_phys_mb = phys >> 20,
+            avail_commit_mb = commit >> 20,
+            "host pipeline workers: little free memory; the bulk compile goes on with {THROTTLED_WORKERS} workers until \
+             there is more (said once)"
+        );
+    }
+    while (phys < MEMORY_RESUME_BYTES || commit < MEMORY_RESUME_BYTES) && bulk_building() {
+        std::thread::sleep(Duration::from_millis(100));
+        match memory_headroom() {
+            Some((p, c)) => (phys, commit) = (p, c),
+            None => break,
+        }
+    }
+    THROTTLED.store(false, Ordering::Relaxed);
+}
+
 struct SystemCommit {
     used: u64,
     limit: u64,
@@ -2279,6 +2342,9 @@ fn workers() -> bool {
                             WORKERS.fetch_sub(1, Ordering::Relaxed);
                             return;
                         }
+                        // Before taking work, so a worker that waits holds none
+                        // (VODKA PR #209).
+                        wait_for_memory_headroom(i);
                         let asked = Instant::now();
                         let p = next(i);
                         crate::cpus::bulk_thread("pipelines");
@@ -2888,6 +2954,7 @@ mod tests {
             container: Default::default(),
             translated: OnceLock::new(),
             quad: OnceLock::new(),
+            unreplaced: OnceLock::new(),
             ambient: None,
         });
         Arc::new(Pending::new(vec![shader], None))
@@ -2921,6 +2988,7 @@ mod tests {
             container: Default::default(),
             translated: OnceLock::new(),
             quad: OnceLock::new(),
+            unreplaced: OnceLock::new(),
             ambient: None,
         })
     }

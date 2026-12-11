@@ -1120,12 +1120,43 @@ struct Feature {
 struct History {
     /// Context dispatches start at one. Zero means the feature has no history.
     next_dispatch: AtomicU64,
+    /// When the last good evaluation was: its history is old after a long
+    /// while without one ([`history_is_old`]).
+    last_good: Mutex<Option<std::time::Instant>>,
+}
+
+/// How long without an evaluation makes a feature's history old: longer
+/// than any hitch in play, shorter than a pause or a loading screen.
+const HISTORY_KEPT: std::time::Duration = std::time::Duration::from_secs(1);
+
+/// Whether a feature's history is too old to build on: `since` its last
+/// good evaluation (`None`: it has none, which [`History::needs_reset`]
+/// already resets for).
+///
+/// Frames the title does not upscale (a pause, a loading screen) do not
+/// advance its dispatch count, so the first frame after them follows the
+/// last one before them by number, and DLSS was handed a history from
+/// before the break unless the title asked for a reset itself.
+/// (GimzzyLarp 4.5.2, GPL-3.0-or-later.)
+fn history_is_old(since: Option<std::time::Duration>) -> bool {
+    since.is_some_and(|gap| gap > HISTORY_KEPT)
 }
 
 impl History {
     /// Called under the NGX lock, together with the evaluation.
     fn needs_reset(&self, dispatch: u64, title_reset: bool) -> bool {
-        title_reset || self.next_dispatch.load(Relaxed) != dispatch
+        self.needs_reset_at(dispatch, title_reset, std::time::Instant::now())
+    }
+
+    /// [`Self::needs_reset`] at `now`: also after a break ([`Self::old_at`]).
+    fn needs_reset_at(&self, dispatch: u64, title_reset: bool, now: std::time::Instant) -> bool {
+        title_reset || self.next_dispatch.load(Relaxed) != dispatch || self.old_at(now)
+    }
+
+    /// Whether the last good evaluation was too long before `now` ([`history_is_old`]).
+    fn old_at(&self, now: std::time::Instant) -> bool {
+        let last = *self.last_good.lock().unwrap_or_else(|e| e.into_inner());
+        history_is_old(last.map(|at| now.saturating_duration_since(at)))
     }
 
     /// Whether the feature has a history that `dispatch` does not follow:
@@ -1136,7 +1167,12 @@ impl History {
     }
 
     fn evaluated(&self, dispatch: u64, result: u32) {
+        self.evaluated_at(dispatch, result, std::time::Instant::now());
+    }
+
+    fn evaluated_at(&self, dispatch: u64, result: u32, now: std::time::Instant) {
         self.next_dispatch.store(if succeeded(result) { dispatch.wrapping_add(1) } else { 0 }, Relaxed);
+        *self.last_good.lock().unwrap_or_else(|e| e.into_inner()) = succeeded(result).then_some(now);
     }
 }
 
@@ -1766,7 +1802,17 @@ pub extern "system" fn dispatch(context: *mut *mut c_void, desc: *const u8) -> u
                     );
                 }
             }
-            let reset = feature.history.needs_reset(dispatch, reset);
+            let now = std::time::Instant::now();
+            if feature.history.old_at(now) && !reset {
+                static SAID: AtomicU64 = AtomicU64::new(0);
+                if SAID.fetch_add(1, Relaxed) < 3 {
+                    tracing::info!(
+                        dispatch,
+                        "DLSS: history restarted after a break of over a second (a pause or a loading screen; said 3 times at most)"
+                    );
+                }
+            }
+            let reset = feature.history.needs_reset_at(dispatch, reset, now);
             map.set_resource(c"Color", color);
             map.set_resource(c"Output", out);
             map.set_resource(c"Depth", depth);
@@ -1842,7 +1888,7 @@ pub extern "system" fn dispatch(context: *mut *mut c_void, desc: *const u8) -> u
 
 #[cfg(test)]
 mod tests {
-    use super::{History, parse_negate_jitter, parse_preset};
+    use super::{HISTORY_KEPT, History, history_is_old, parse_negate_jitter, parse_preset};
 
     const NGX_SUCCESS: u32 = 1;
     const NGX_FAIL: u32 = 0xBAD0_0000;
@@ -1887,6 +1933,26 @@ mod tests {
         history.evaluated(4, NGX_SUCCESS);
         assert!(!history.needs_reset(5, false));
         assert!(History::default().needs_reset(5, false));
+    }
+
+    #[test]
+    fn history_is_old_after_a_break_and_not_after_a_hitch() {
+        use std::time::Duration;
+        assert!(!history_is_old(None));
+        assert!(!history_is_old(Some(Duration::from_millis(520))));
+        assert!(!history_is_old(Some(HISTORY_KEPT)));
+        assert!(history_is_old(Some(HISTORY_KEPT + Duration::from_millis(1))));
+        assert!(history_is_old(Some(Duration::from_secs(30))));
+
+        let history = History::default();
+        let t0 = std::time::Instant::now();
+        history.evaluated_at(1, NGX_SUCCESS, t0);
+        assert!(!history.needs_reset_at(2, false, t0 + Duration::from_millis(400)));
+        // The next dispatch by number, after a pause: the history is from before it.
+        assert!(history.needs_reset_at(2, false, t0 + Duration::from_secs(5)));
+        // A failed evaluation keeps no history to age.
+        history.evaluated_at(2, NGX_FAIL, t0);
+        assert!(!history.old_at(t0 + Duration::from_secs(5)));
     }
 
     #[test]

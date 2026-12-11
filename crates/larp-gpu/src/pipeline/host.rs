@@ -474,6 +474,9 @@ pub(crate) struct Stage {
     pub(crate) heap_structures: bool,
     /// The stage runs its program's quad mask variant (`Shader::quad_translated`).
     pub(crate) quad: bool,
+    /// The stage runs its program's translation without its replacement, D3D12 having refused
+    /// the pipeline with it (`Shader::unreplaced_translated`).
+    pub(crate) fallback: bool,
     /// What a bind reads of the stage's program ([`Plan`]).
     pub(crate) plan: Arc<Plan>,
 }
@@ -626,8 +629,14 @@ impl Plan {
 
 impl Stage {
     pub(crate) fn translated(&self) -> &Translated {
-        if self.quad { self.shader.quad_translated() } else { self.shader.translated() }
-            .expect("host pipelines are made from translated shaders")
+        if self.quad {
+            self.shader.quad_translated()
+        } else if self.fallback {
+            self.shader.unreplaced_translated()
+        } else {
+            self.shader.translated()
+        }
+        .expect("host pipelines are made from translated shaders")
     }
 }
 
@@ -723,6 +732,13 @@ impl HostPipeline {
     /// state `g`, or for one compute shader. With `quad`, the quad mask
     /// variant of the graphics one (`super::quad_pipeline`).
     pub(crate) fn new(shaders: &[Arc<Shader>], g: Option<&GraphicsState>, quad: bool) -> Option<HostPipeline> {
+        Self::build(shaders, g, quad, false)
+    }
+
+    /// [`Self::new`]; with `fallback`, each stage whose program has a replacement
+    /// (`crate::shader_replace`) runs the translation instead: what a pipeline that D3D12
+    /// refused with the replacement is made again with (VODKA 0.5.2).
+    fn build(shaders: &[Arc<Shader>], g: Option<&GraphicsState>, quad: bool, fallback: bool) -> Option<HostPipeline> {
         let _zone = larp_tracy::zone!("host pipeline", "{shaders:?}");
         // For the report when the host device is removed: what this thread
         // has on disk from here on.
@@ -768,11 +784,20 @@ impl HostPipeline {
         if mesh.is_some() && !host()?.mesh_shaders() {
             return refuse("the host GPU has no mesh shaders (or no shader model 6.6)", shaders);
         }
-        fn translation(s: &Shader, quad: bool) -> Option<&Translated> {
-            if quad { s.quad_translated() } else { s.translated() }
+        fn translation(s: &Shader, quad: bool, fallback: bool) -> Option<&Translated> {
+            if quad {
+                s.quad_translated()
+            } else if fallback && s.translated().is_some_and(|t| t.replaced) {
+                s.unreplaced_translated()
+            } else {
+                s.translated()
+            }
         }
+        // A pipeline with a replaced stage that D3D12 refuses is made again without the
+        // replacements, once.
+        let can_fallback = !fallback && stages.iter().any(|&(s, _, q)| !q && s.translated().is_some_and(|t| t.replaced));
         for &(s, _, quad) in &stages {
-            translation(s, quad)?;
+            translation(s, quad, fallback)?;
         }
         let host = host()?;
 
@@ -786,8 +811,9 @@ impl HostPipeline {
         // Where the driver keeps the static samplers (`super::samplers`).
         let mut places = Vec::new();
         for &(shader, visibility, quad) in &stages {
-            let translated = translation(shader, quad)?;
+            let translated = translation(shader, quad, fallback)?;
             let t = &translated.host;
+            let stage_fallback = fallback && !quad && shader.translated().is_some_and(|t| t.replaced);
             let mut stage = Stage {
                 shader: shader.clone(),
                 user_data: None,
@@ -796,8 +822,9 @@ impl HostPipeline {
                 root_uavs: Vec::new(),
                 walks_listed: !t.root_srvs.iter().any(|&s| larp_shader::emit::sites::is_rtas_slot(s))
                     && u64::from_str_radix(&shader.hash, 16).is_ok_and(larp_shader::emit::sites::listed),
-                heap_structures: crate::shader_replace::heap_structures(&shader.hash),
+                heap_structures: !stage_fallback && crate::shader_replace::heap_structures(&shader.hash),
                 quad,
+                fallback: stage_fallback,
                 plan: translated.plan(),
             };
             let dwords = t.user_data_dwords();
@@ -918,6 +945,14 @@ impl HostPipeline {
         samplers.extend(super::samplers::sentinel(&places));
         let (root, root_blob) = match root_signature(host, &params, &samplers, compute.is_some()) {
             Ok(root) => root,
+            Err(e) if can_fallback => {
+                tracing::warn!(
+                    error = %e,
+                    ?shaders,
+                    "host root signature: refused with a shader replacement, made again with the translation"
+                );
+                return Self::build(shaders, g, quad, true);
+            }
             Err(e) => {
                 tracing::warn!(error = %e, ?shaders, "host root signature: refused");
                 return None;
@@ -930,7 +965,7 @@ impl HostPipeline {
             Cow::Owned([&*root_blob, places.as_slice()].concat())
         };
         let code = |i: usize| {
-            stages.get(i).and_then(|&(s, _, quad)| translation(s, quad)).map_or(
+            stages.get(i).and_then(|&(s, _, quad)| translation(s, quad, fallback)).map_or(
                 D3D12_SHADER_BYTECODE::default(),
                 |t| D3D12_SHADER_BYTECODE {
                     pShaderBytecode: t.host.dxil.as_ptr().cast(),
@@ -940,7 +975,7 @@ impl HostPipeline {
         };
         // The same code as bytes for the pipeline's name on disk, borrowed
         // (a stage's DXIL runs to hundreds of kilobytes).
-        let dxil = |i: usize| code_slice(stages.get(i).and_then(|&(s, _, quad)| translation(s, quad)));
+        let dxil = |i: usize| code_slice(stages.get(i).and_then(|&(s, _, quad)| translation(s, quad, fallback)));
         if compute.is_some() {
             let desc = D3D12_COMPUTE_PIPELINE_STATE_DESC {
                 // SAFETY: a borrowed pointer the description never releases.
@@ -963,6 +998,16 @@ impl HostPipeline {
             );
             let pso = match made {
                 Ok(pso) => pso,
+                // (Not when its blob is on disk and it was passed over: nothing was refused.)
+                Err(e) if can_fallback && !super::blobs::passed_over() => {
+                    tracing::warn!(
+                        error = %e,
+                        ?shaders,
+                        "host pipeline: refused with a shader replacement, made again with the translation"
+                    );
+                    host.log_messages();
+                    return Self::build(shaders, g, quad, true);
+                }
                 Err(e) => {
                     tracing::warn!(error = %e, ?shaders, "host pipeline: refused");
                     host.log_messages();
@@ -1052,8 +1097,8 @@ impl HostPipeline {
         // fall back on what `draw` does for rectangles.
         let mut rect_gs: Option<Arc<[u8]>> = None;
         if g.topology.0 == RECTANGLES {
-            let vs_t = stages[0].0.translated()?;
-            let ps_stage = stages.get(1).and_then(|&(s, _, quad)| Some((s, translation(s, quad)?)));
+            let vs_t = translation(stages[0].0, stages[0].2, fallback)?;
+            let ps_stage = stages.get(1).and_then(|&(s, _, quad)| Some((s, translation(s, quad, fallback)?)));
             let replaced = vs_t.replaced || ps_stage.as_ref().is_some_and(|(_, t)| t.replaced);
             let cache_key = (stages[0].0.full_hash, ps_stage.as_ref().map(|(s, _)| s.full_hash), quad);
             if !replaced
@@ -1632,22 +1677,36 @@ struct SharedRoot(ID3D12RootSignature);
 /// entries are never removed, so a device with an entry here stays alive
 /// for the process, and its address can never be freed and reused by
 /// another device that would then be served the first one's root signatures.
+///
+/// They are made in the same order in every run (`super::roots`): the first
+/// ask for a device makes those of earlier runs first, in the order they
+/// were first made, and a new one is made under the lock, so the order it
+/// is listed in is the order it was made in. The driver's shader cache keeps
+/// a pipeline by the root signatures made before it.
 fn cached_root(device: &ID3D12Device, bytes: &[u8]) -> windows::core::Result<ID3D12RootSignature> {
     use windows::core::Interface;
-    type Roots = HashMap<usize, HashMap<Vec<u8>, SharedRoot>>;
+    type Roots = HashMap<usize, super::roots::DeviceRoots<SharedRoot>>;
     static ROOTS: LazyLock<RwLock<Roots>> = LazyLock::new(Default::default);
     let raw = device.as_raw() as usize;
-    if let Some(root) = ROOTS.read().unwrap_or_else(|e| e.into_inner()).get(&raw).and_then(|roots| roots.get(bytes)) {
+    if let Some(root) =
+        ROOTS.read().unwrap_or_else(|e| e.into_inner()).get(&raw).and_then(|roots| roots.made.get(bytes))
+    {
         return Ok(root.0.clone());
     }
-    // Made outside the lock: the driver may take a while.
+    let mut roots = ROOTS.write().unwrap_or_else(|e| e.into_inner());
+    let roots = roots.entry(raw).or_insert_with(|| {
+        let (listed, list) = super::roots::listed(device);
+        super::roots::DeviceRoots { made: listed.into_iter().map(|(b, r)| (b, SharedRoot(r))).collect(), list }
+    });
+    // Another thread may have made the same one meanwhile.
+    if let Some(root) = roots.made.get(bytes) {
+        return Ok(root.0.clone());
+    }
     // SAFETY: `bytes` is a whole serialized root signature.
     let made: ID3D12RootSignature = unsafe { device.CreateRootSignature(0, bytes)? };
-    let mut roots = ROOTS.write().unwrap_or_else(|e| e.into_inner());
-    // Another thread may have made the same one meanwhile: every caller
-    // takes the one kept first.
-    let kept = roots.entry(raw).or_default().entry(bytes.to_vec()).or_insert(SharedRoot(made));
-    Ok(kept.0.clone())
+    roots.made.insert(bytes.to_vec(), SharedRoot(made.clone()));
+    roots.list.append(bytes);
+    Ok(made)
 }
 
 #[cfg(test)]
