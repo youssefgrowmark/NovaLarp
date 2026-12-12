@@ -7314,7 +7314,10 @@ pub(crate) fn settle_now(why: usize) {
     if !late() {
         return;
     }
-    let Some(host) = host() else {
+    // Until the device is published no caller can have submitted flights:
+    // a CPU fence wait must not start (or block on) the device's creation
+    // (VODKA 0.6.0).
+    let Some(host) = host_if_initialized() else {
         return;
     };
     let locking = crate::submitzones::within(crate::submitzones::Kind::Lock);
@@ -8363,6 +8366,12 @@ impl Host {
                 crate::sparse::send(self);
                 self.copies_behind_tiles();
             }
+            // Uploads into tiled alias-pool buffers: their tile mappings first
+            // (as `small_send`; VODKA 0.6.0, #5693 copy-queue race).
+            if !up.is_empty() {
+                crate::poolheap::send(self);
+                self.copies_behind_tiles();
+            }
             let mut copies: Vec<CopyRef<'_>> = Vec::with_capacity(total);
             for c in &pieces {
                 copies.push(CopyRef {
@@ -8485,6 +8494,12 @@ impl Host {
             return;
         }
         let (owned, up): (Vec<_>, Vec<_>) = owned.into_iter().partition(|send| send.copy.readback().is_some());
+        // Pending alias-pool tile mappings go out on the graphics queue ahead
+        // of uploads into tiled pool buffers made since (`shadow::owned_copy`),
+        // and the copy queue waits for them (`copies_behind_tiles` below), so it
+        // never writes into tiles not yet mapped or still in use (VODKA 0.6.0,
+        // #5693 copy-queue race).
+        crate::poolheap::send(self);
         if !up.is_empty() {
             let copies: Vec<CopyUp> = up
                 .iter()
@@ -8498,6 +8513,7 @@ impl Host {
                     piece_id: 0,
                 })
                 .collect();
+            self.copies_behind_tiles();
             self.copy_send(number, &copies);
             // Until this submission has finished (it is counted started),
             // whose queue runs behind the copies: the copies they go into,
@@ -9002,6 +9018,9 @@ impl Host {
         let mut seen: Vec<Seen> = Vec::new();
         let mut shows = Vec::new();
         let mut buffers = Vec::new();
+        // The GPU detiles' scratch outputs (`crate::detile_gpu`): held, as the
+        // upload buffers, until this submission has finished.
+        let mut gpu_holds = Vec::new();
         // SAFETY: the list's last submission finished; live textures and
         // upload buffers (retired below, held until then), footprints and
         // subresources inside them.
@@ -9030,6 +9049,36 @@ impl Host {
                                 };
                                 list.CopyTextureRegion(&to, 0, 0, 0, &from, None);
                             }
+                        }
+                        Op::GpuUpload { into, subresource, prepared } => {
+                            buffers.push(prepared.raw.clone());
+                            gpu_holds.push((prepared.output.clone(), prepared.scratch_hold()));
+                            let Some(i) = find(&mut seen, into) else { continue };
+                            move_to(&mut seen, i, D3D12_RESOURCE_STATE_COPY_DEST, &mut barriers);
+                            if !barriers.is_empty() {
+                                list.ResourceBarrier(&std::mem::take(&mut barriers));
+                            }
+                            // Detiled by compute into the scratch output, then
+                            // copied as a CPU-detiled piece is (LarpCity #5479).
+                            crate::detile_gpu::record(&list, prepared);
+                            let to = D3D12_TEXTURE_COPY_LOCATION {
+                                pResource: std::mem::transmute_copy(&seen[i].texture),
+                                Type: D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX,
+                                Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 { SubresourceIndex: *subresource },
+                            };
+                            let from = D3D12_TEXTURE_COPY_LOCATION {
+                                pResource: std::mem::transmute_copy(&prepared.output),
+                                Type: D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT,
+                                Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 { PlacedFootprint: prepared.footprint },
+                            };
+                            list.CopyTextureRegion(&to, 0, 0, 0, &from, None);
+                            // The scratch arena may hold another mip in this list or a
+                            // later submission: each use starts in COMMON.
+                            list.ResourceBarrier(&[transition(
+                                &prepared.output,
+                                D3D12_RESOURCE_STATE_COPY_SOURCE,
+                                D3D12_RESOURCE_STATE_COMMON,
+                            )]);
                         }
                         Op::Copy { from, into, subresources } => {
                             let (Some(f), Some(i)) = (find(&mut seen, from), find(&mut seen, into)) else {
@@ -9097,6 +9146,14 @@ impl Host {
         // Until this submission has finished (it is counted started).
         for buffer in buffers {
             retire(buffer);
+        }
+        // The GPU detiles' scratch outputs, each arena once: the hold beside
+        // each keeps its arena alive until this submission has finished.
+        let mut held_outputs = std::collections::HashSet::new();
+        for hold in gpu_holds {
+            if held_outputs.insert(hold.0.as_raw() as usize) {
+                retire(hold);
+            }
         }
         drop(seen);
         drop(ops);
@@ -11448,6 +11505,9 @@ impl Host {
         }
         // Textures of the title's events (`crate::texevents`): their copies
         // ahead of this submission's lists, then the slots the events wrote.
+        // The alias pool's tile mappings first, in case a texture written is
+        // a tiled pool member made since (VODKA 0.6.0, #5693 copy-queue race).
+        crate::poolheap::send(self);
         crate::submitzones::to(crate::submitzones::Place::TextureSend);
         self.texture_send(this_submission);
         // Buffer objects (`crate::bufobj`, diagnostics): the lists that used
@@ -11507,6 +11567,9 @@ impl Host {
         // what the lists of this submission and later ones use, on the
         // graphics queue ahead of them.
         crate::sparse::send(self);
+        // Tile mappings of the alias pool's reserved copies (`crate::poolheap`),
+        // likewise ahead of the lists (larpcity/larp #5693, via VODKA 0.6.0).
+        crate::poolheap::send(self);
         crate::submitzones::to(crate::submitzones::Place::CardBefore);
         let back = declared_writes(runs);
         let card = self.card_before(runs, &back, flown);
@@ -18312,6 +18375,33 @@ impl Host {
             Ok(()) => buffer,
             Err(error) => {
                 tracing::warn!(%error, size, placed = placement.is_some(), "host buffers: no GPU-owned title buffer");
+                None
+            }
+        }
+    }
+
+    /// [`Host::owned_title_buffer`]'s buffer reserved, its memory the tiles
+    /// its caller maps (`crate::poolheap::map`) (larpcity/larp #5693, via
+    /// VODKA 0.6.0).
+    pub(crate) fn owned_title_buffer_reserved(&self, size: u64) -> Option<ID3D12Resource> {
+        let device = self.device.cast::<ID3D12Device10>().ok()?;
+        let desc = crate::poolheap::buffer_desc(size);
+        let mut buffer: Option<ID3D12Resource> = None;
+        // SAFETY: a plain reserved buffer; the out pointer is ours.
+        let made = unsafe {
+            device.CreateReservedResource2(
+                &desc,
+                D3D12_BARRIER_LAYOUT_UNDEFINED,
+                None,
+                None::<&ID3D12ProtectedResourceSession>,
+                None,
+                &mut buffer,
+            )
+        };
+        match made {
+            Ok(()) => buffer,
+            Err(error) => {
+                tracing::warn!(%error, size, "host buffers: no reserved GPU-owned title buffer");
                 None
             }
         }

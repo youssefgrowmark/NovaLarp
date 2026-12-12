@@ -45,6 +45,8 @@ pub mod pager;
 pub mod pieces;
 /// Streamed mip levels on the card, under handles (in the title's memory's place).
 pub mod mips;
+/// Streamed mips detiled by a compute pass (LarpCity #5479, via VODKA 0.6.0).
+mod detile_gpu;
 mod bufobj;
 mod mip_bias;
 /// The title's freed view slots, held back from its pool while lists in flight can name them.

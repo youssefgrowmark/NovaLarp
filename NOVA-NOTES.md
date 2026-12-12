@@ -322,6 +322,85 @@ as the crate `larp-ultrawide`; Nova now vendors that crate as VODKA 0.5.5 has it
   have) runs beside VI-Ultrawide's pause-map cursor patches. If the map cursor is off at 16:10, look there first.
   Cost: 1920x1200 renders 11% more pixels than 1920x1080 (DLSS Quality: 1280x800 vs 1280x720).
 
+## Ported from VODKA 0.6.0 (2026-12-12, seventh pass)
+
+Source: `Downloads\vodka-0.6.0\vodka-0.6.0`, the same tree as tag `v0.6.0` of github.com/skuza-oss/vodka
+(checked file by file against the tag). Each 0.5.5 -> 0.6.0 change was compared with Nova's code
+at the site VODKA changed. Built on branch `vodka-0.6.0-port` (on top of the sixth pass).
+
+Ported (on by default; each has a switch to turn it off):
+
+- **Alias pool in 64 KiB tiles** (LarpCity #5693, `poolheap.rs`): with one heap for any resource and tiled
+  resources tier 2 (Windows NVIDIA, not AMD or Wine), the pool's host copies are reserved resources whose
+  tiles are mapped like the title's pages, a heap tile per title page. VODKA measured 389 MB for what the
+  placed layout held in 476-499 MB. Depth/stencil copies, which can't be reserved, are placed whole in the
+  same heap. The mappings go to the graphics queue ahead of the lists (`host.rs`: card prep, texture send,
+  `small_send`, the batched small/heap send). Textures: `resource.rs` `CreateReservedResource2`; buffers:
+  `Host::owned_title_buffer_reserved` (`shadow.rs` `owned_copy`). `LARP_ALIAS_TILED=0` keeps the placed layout.
+- **Copy-queue race with the tiles** (VODKA Wave 6C): `poolheap::send` signals the tiles fence after its
+  mappings, and uploads into pool buffers wait for it (`copies_behind_tiles`) before the copy queue writes.
+- **Shoreline blue/purple fringe** (VODKA PR #443, rison1337; issues #295/#322): the shoreline pass's
+  RGBA32F UAV and the R11G11B10_FLOAT render target that partly aliases it on the console get no shared host
+  bytes (tiled and placed layouts). This is the fringe Nova showed along water (12-11 screenshot). While
+  `alias_share = off` in options.ini (LARP_ALIAS_SHARE=0) the pool isn't used at all, so neither this nor
+  the tiles applies. They apply once `alias_share` is back on.
+- **Fixed-tile heaps** (LarpCity #5692, `heaps.rs`): ray tracing's structure tiles and positions' pool chunks
+  (never moved) go to 4 MiB card heaps of their own (`Kind::CardTilesFixed`), so they no longer keep the
+  frame buffers' 128 MiB heaps from emptying (VODKA: about 90 MB back on a 6 GB card).
+- **Smaller buffer heaps under 10 GB** (LarpCity #5691, the heap-size part only): 64 MiB instead of 128 MiB
+  on cards under 10 GiB, so a heap empties sooner and the spare kept empty is half the size.
+- **Ray-tracing geometry bounds** (LarpCity #2004, `rt.rs`): the packed-index decoder checks block ids,
+  stream bytes and vertex counts (out of range: a degenerate triangle), and the quantised-position decoder
+  writes NaN/Inf or |coord| > 1e10 as a quiet NaN (an inactive triangle to DXR) instead of garbage that can
+  break a BLAS build. Internal compute shaders only: no title pipeline changes.
+- **GPU texture detiling** (LarpCity #5479, new `detile_gpu.rs`, `mips.rs`, `host.rs` mip send): a streamed
+  mip that is 2D, block-compressed (8/16-byte blocks), on a non-XOR addressable swizzle and at least 64 KiB is
+  detiled by a compute pass on the graphics queue instead of the CPU. Scratch is two 8 MiB arenas (16 MiB in
+  all). A piece it can't take (no scratch free, other layouts, CPU-read or hash-checked pieces) goes the CPU
+  way as before. `LARP_GPU_DETILE=0` keeps everything on the CPU.
+- **DXIL shedding** (DarlingLucia `03ad2d8`, `pipeline.rs`, `pipeline/host.rs`, `make.rs`): a translation's
+  DXIL now sits in a slot of its own. Once the warmup is over (the "every queued one is made" line, the
+  render-phase hold, and a batch of 10+ made in play), a thread `larp-shed-dxil` lets go of each one whose
+  shader-cache entry gives the same bytes back. A pipeline made later reads them again from the cache.
+  Replacements, postfx-patched translations and the quad-mask stage are never shed. Log line:
+  `shader translations: DXIL let go after the warmup`. `LARP_SHED_DXIL=0` keeps them.
+- **CPU fence wait no longer starts the device** (`host.rs` `settle_now`): `host_if_initialized()`
+  in place of `host()`.
+- **Volumetric froxel light-march replacement** (OceanDrive, `shaders/replace/6697dff15287e544.compute.hlsl`
+  + `volumetric_froxel_march.hlsli`): same view-heap layout as Nova's (`view_heap_layout.hlsli` is
+  identical). If its interface does not match Nova's translation, `shader_replace` refuses it and the
+  translation is used. Only the pipelines using that shader rebuild.
+- The three new switches are runtime-only in the warm manifest (`pipeline/manifest.rs`).
+
+Not ported, and why:
+
+- Direct VRAM writes (`LARP_HEAP_DIRECT`, `LARP_OBJECT_DIRECT`, LarpCity #5707 and its race fixes) and FIFO
+  submit-ahead (`LARP_SUBMIT_AHEAD`, #5706): opt-in, off by default in VODKA too.
+- Frame Warp (Reflex 2), DLSS SR kept beside Ray Reconstruction, DLSS-FG pause reasons: Nova has no RR
+  and runs frame generation off.
+- Texture heap compaction and adaptive pressure drop (#5691's other parts): written for VODKA's size-split
+  allocator. Nova's `d3d12ma/shim.cpp` splits heaps by lifetime (permanent / transient) and releases
+  spares itself (`larp_d3d12ma_spares`), and Nova's dynamic VRAM governor already thins textures. Larger
+  texture blocks (`LARP_TEX_BLOCK_MB`) only switch on with a 6 GB+ budget and 4 GB free, never on this card.
+- Startup preload of drawn and shadow-caster pipelines, and the "startup race" fix: Nova keeps compute, drawn
+  (`drawn-pipelines.txt`), world-load and quad-variant pipelines resident at startup under commit and VRAM
+  guards (LarpCity's design). It decides per pipeline when made, so it has no such race. The 12-12 run's
+  in-play waits (191 pipelines from blob, 52 s blocked) were pipelines never drawn before, and they are now
+  in `drawn-pipelines.txt` for the next run.
+- Tequila scheduling (E-core workers, translator priority): Nova's own hybrid placement already keeps frame
+  threads on P-cores, background workers off them, and the process above normal priority.
+- Barrier merge (OceanDrive): Nova already drops duplicate and subsumed global barriers (`LARP_DEDUP_BARRIERS`).
+  RT scoped UAV barriers: left out to keep the device-removed risk down.
+- mimalloc tuning: Nova's `larp-core` allocator tuning already goes further (purge delay 0, eager commit off).
+- DRED `hw` mode: Nova's DRED notes the program of each draw, which is what makes its report useful.
+- #266 (loose windows clipped around taken buffers), #5646 (lock-free card dirty hints), #5399 (upload
+  dedup), long-frame hitch fields, Fat LTO, the installer: VODKA's own code paths, or not needed by Nova.
+
+Not tested in game yet. First run: the pipelines using `6697dff15287e544` rebuild. Nothing else changes
+pipeline names. Log lines to look for: `alias pool: 64 KiB tiles mapped like the title's pages`
+(`on=true`, only with `alias_share` on), `shader translations: DXIL let go after the warmup`,
+and no `GPU mip detile unavailable` line.
+
 ## Building on another Windows PC
 
 1. Install **Visual Studio 2022 Build Tools** with the "Desktop development with C++" workload

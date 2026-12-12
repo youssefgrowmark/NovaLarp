@@ -50,7 +50,7 @@ const MAX_MANIFEST_BYTES: u64 = 64 << 20;
 
 /// Variables of these names change nothing a blob's name follows from:
 /// runtime knobs, logging and this switch itself.
-const RUNTIME_ONLY: [&str; 21] = [
+const RUNTIME_ONLY: [&str; 24] = [
     "LARP_PRELOAD",
     "LARP_KEEP_GRAPHICS_PIPELINES",
     "LARP_KEEP_DRAWN_PIPELINES",
@@ -72,6 +72,10 @@ const RUNTIME_ONLY: [&str; 21] = [
     "LARP_FILLED_LEVELS",
     "LARP_PRESENT_WAIT",
     "LARP_SLFG_NO_CAMERA",
+    // VODKA 0.6.0's switches: the alias pool's tiles, GPU detiling, DXIL shedding.
+    "LARP_ALIAS_TILED",
+    "LARP_GPU_DETILE",
+    "LARP_SHED_DXIL",
 ];
 /// Nor do those with these prefixes.
 const RUNTIME_ONLY_PREFIXES: [&str; 2] = ["LARP_PRELOAD_", "LARP_LOG_"];

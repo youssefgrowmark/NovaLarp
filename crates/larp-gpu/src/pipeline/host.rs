@@ -799,6 +799,13 @@ impl HostPipeline {
         for &(s, _, quad) in &stages {
             translation(s, quad, fallback)?;
         }
+        // Each stage's code, held for this making: the translation's, or once
+        // shed read again from the shader cache (`super::shed_dxil`).
+        let dxils: Vec<Option<Arc<[u8]>>> = stages.iter().map(|&(s, _, quad)| s.dxil_bytes(quad, fallback)).collect();
+        if dxils.iter().any(Option::is_none) {
+            tracing::warn!(?shaders, "host pipeline: a stage's code could not be had");
+            return None;
+        }
         let host = host()?;
 
         // The root signature the translated shaders' bindings define.
@@ -965,17 +972,13 @@ impl HostPipeline {
             Cow::Owned([&*root_blob, places.as_slice()].concat())
         };
         let code = |i: usize| {
-            stages.get(i).and_then(|&(s, _, quad)| translation(s, quad, fallback)).map_or(
-                D3D12_SHADER_BYTECODE::default(),
-                |t| D3D12_SHADER_BYTECODE {
-                    pShaderBytecode: t.host.dxil.as_ptr().cast(),
-                    BytecodeLength: t.host.dxil.len(),
-                },
-            )
+            dxils.get(i).and_then(|o| o.as_deref()).map_or(D3D12_SHADER_BYTECODE::default(), |bytes| {
+                D3D12_SHADER_BYTECODE { pShaderBytecode: bytes.as_ptr().cast(), BytecodeLength: bytes.len() }
+            })
         };
         // The same code as bytes for the pipeline's name on disk, borrowed
         // (a stage's DXIL runs to hundreds of kilobytes).
-        let dxil = |i: usize| code_slice(stages.get(i).and_then(|&(s, _, quad)| translation(s, quad, fallback)));
+        let dxil = |i: usize| code_slice(dxils.get(i).and_then(|o| o.as_deref()));
         if compute.is_some() {
             let desc = D3D12_COMPUTE_PIPELINE_STATE_DESC {
                 // SAFETY: a borrowed pointer the description never releases.
@@ -1111,8 +1114,8 @@ impl HostPipeline {
                 rect_gs = Some(cached);
             } else {
                 match larp_shader::emit::rect_list_gs(
-                    &vs_t.host.dxil,
-                    ps_stage.as_ref().map(|(_, t)| &t.host.dxil[..]),
+                    dxils[0].as_deref().unwrap_or(&[]),
+                    dxils.get(1).and_then(|o| o.as_deref()),
                 ) {
                     Ok(gs) => {
                         let gs: Arc<[u8]> = Arc::from(gs);
@@ -1502,11 +1505,11 @@ fn mesh_pipeline(
     }
 }
 
-/// The bytes of a stage's shader code, borrowed from its translation (none
-/// for an absent stage): what [`HostPipeline::new`]'s `code` points the
-/// description at.
-fn code_slice(t: Option<&Translated>) -> &[u8] {
-    t.map_or(&[], |t| &t.host.dxil[..])
+/// The bytes of a stage's shader code, borrowed from what the making holds
+/// (none for an absent stage): what [`HostPipeline::new`]'s `code` points
+/// the description at.
+fn code_slice(bytes: Option<&[u8]>) -> &[u8] {
+    bytes.unwrap_or(&[])
 }
 
 pub(super) fn serialize_root_signature(

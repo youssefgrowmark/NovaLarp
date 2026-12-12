@@ -5,7 +5,7 @@ name: Build Nova
 
 on:
   push:
-    branches: [update-2026-12-11, gimzzy-4.7-port, sixteen-ten-output]
+    branches: [update-2026-12-11, gimzzy-4.7-port, sixteen-ten-output, vodka-0.6.0-port]
   workflow_dispatch:
 
 permissions:
@@ -86,6 +86,12 @@ jobs:
         continue-on-error: true
         shell: pwsh
         run: cargo test -p larp-gpu --lib -- dlss sampler mip_bias roots pipeline::host overlap_tests update_tests descriptor residency pager cardmem overlay memwatch pieces blobs
+
+      - name: Test larp-gpu (VODKA 0.6.0 port)
+        if: always()
+        continue-on-error: true
+        shell: pwsh
+        run: cargo test -p larp-gpu --lib -- poolheap overlap_tests fixed_heap_tests detile_gpu shed_tests rt:: mips:: manifest
 
       - name: Test larp-hle (changed modules)
         if: always()
