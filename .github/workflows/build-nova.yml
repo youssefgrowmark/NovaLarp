@@ -91,7 +91,7 @@ jobs:
         if: always()
         continue-on-error: true
         shell: pwsh
-        run: cargo test -p larp-gpu --lib -- poolheap overlap_tests fixed_heap_tests detile_gpu shed_tests rt:: mips:: manifest
+        run: cargo test -p larp-gpu --lib -- poolheap overlap_tests fixed_heap_tests detile_gpu shed_tests decode_and_positions kept_limit manifest
 
       - name: Test larp-hle (changed modules)
         if: always()
