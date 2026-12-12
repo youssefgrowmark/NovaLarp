@@ -1783,7 +1783,7 @@ fn make_feature(
     let mut handle = std::ptr::null_mut();
     // (What the feature takes of the card is in no pool of the account:
     // the system's figures around its making say it.)
-    let memory = |when| {
+    let memory = |when: &str| {
         if let Some(host) = crate::host::host() {
             host.log_video_memory(when);
         }

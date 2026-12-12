@@ -2267,15 +2267,6 @@ pub(crate) fn held_texture(address: usize) -> Option<Held> {
     (all.contains(&address) && unsafe { object::add_ref_alive(this) }).then(|| Held(this))
 }
 
-/// A title texture's host copy if one is made already, without making one
-/// (`crate::rr::gbuffer`).
-pub(crate) fn host_copy_made(this: This) -> Option<std::sync::Arc<HostTexture>> {
-    if this.is_null() {
-        return None;
-    }
-    hosted(this, false).map(|made| made.0)
-}
-
 /// A title texture's host copy and twin, made now if this is its first use,
 /// in one ask ([`hosted`]): what a use passes down to the steps that need
 /// either. Asking is a use.
