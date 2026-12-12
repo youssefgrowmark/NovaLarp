@@ -2235,6 +2235,47 @@ pub(crate) fn host_copy(this: This) -> Option<std::sync::Arc<HostTexture>> {
     hosted(this, true).map(|made| made.0)
 }
 
+/// A reference held on a title texture (DLSS Ray Reconstruction's guides,
+/// `crate::rr`): the texture stays alive while this lives.
+pub(crate) struct Held(This);
+
+// SAFETY: `This` is a refcounted title resource, released by its own call.
+unsafe impl Send for Held {}
+
+impl Held {
+    pub(crate) fn get(&self) -> This {
+        self.0
+    }
+}
+
+impl Drop for Held {
+    fn drop(&mut self) {
+        resource_release(self.0);
+    }
+}
+
+/// A reference on the live title texture at `address` (its object), if it
+/// is still in [`TEXTURES`] (VODKA 0.4.0, for `crate::rr`).
+pub(crate) fn held_texture(address: usize) -> Option<Held> {
+    if address == 0 {
+        return None;
+    }
+    let all = textures();
+    let this = address as This;
+    // SAFETY: a texture in the table cannot finish dropping while the table
+    // is locked (it leaves the table before it is freed).
+    (all.contains(&address) && unsafe { object::add_ref_alive(this) }).then(|| Held(this))
+}
+
+/// A title texture's host copy if one is made already, without making one
+/// (`crate::rr::gbuffer`).
+pub(crate) fn host_copy_made(this: This) -> Option<std::sync::Arc<HostTexture>> {
+    if this.is_null() {
+        return None;
+    }
+    hosted(this, false).map(|made| made.0)
+}
+
 /// A title texture's host copy and twin, made now if this is its first use,
 /// in one ask ([`hosted`]): what a use passes down to the steps that need
 /// either. Asking is a use.

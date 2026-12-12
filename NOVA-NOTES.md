@@ -401,6 +401,39 @@ pipeline names. Log lines to look for: `alias pool: 64 KiB tiles mapped like the
 (`on=true`, only with `alias_share` on), `shader translations: DXIL let go after the warmup`,
 and no `GPU mip detile unavailable` line.
 
+## DLSS Ray Reconstruction and the DLSS INT8 Accelerator (2026-12-12, eighth pass)
+
+Source: VODKA 0.6.0 (`rr.rs`, `rr/gbuffer.rs`, `rr/convert.rs`, its port of LarpCity PR #930, and
+its `LARP_DLSS_INT8` loader). Branch `ray-reconstruction`, on top of the seventh pass.
+
+- **Ray Reconstruction** (`crates/larp-gpu/src/rr*.rs`, `dlss.rs`, `draw.rs`): off by default. On
+  (`settings.ini` `[picture] ray_reconstruction = on`, the F10 Picture row, or `LARP_RR=1`), DLSS
+  evaluates NGX feature 13 (SuperSamplingDenoising) in place of Super Resolution on every frame whose
+  G-buffer was seen. `draw.rs` `targets_viewed` hands each render-target binding to
+  `rr::gbuffer::bound`, which matches the title's G-buffer pass by its formats (built-in map
+  `pass:29/28/28/28/34/28`, `LARP_RR_GBUFFER` to override, `LARP_RR_PROBE=<frames>` to dump bindings).
+  A compute pass (`rr/convert.rs`) turns its targets into linear diffuse albedo, integrated specular
+  albedo (EnvBRDFApprox2 from F0²) and world normals + roughness (oct24, 1 − gloss), plus the
+  reflections' hit distance and a reactive mask. The camera comes from `71883e40620a567a`'s constants
+  and the hit distance from `63381c3250b287fa`'s texture (`draw.rs` `observe_rr_dispatch`). Any frame
+  without these falls back to Super Resolution. 30 NGX refusals in a row turn RR off for the run.
+  - `dlss.rs`: the RR feature lives in its own slot beside Super Resolution's; SR stays made
+    (`LARP_DLSS_KEEP_SR=0` frees it while RR runs). `LARP_RR_PRESET` picks the RR preset (default F).
+    The NGX line at start says `Ray Reconstruction available/unavailable`.
+  - Needs `nvngx_dlssd.dll` where NGX looks: `bin\dlss\` (Nova's model folder) or beside `larp.exe`.
+    Not in this repository (NVIDIA's runtime).
+  - Cost: more GPU time than Super Resolution and card memory for a second feature plus about 30 MB
+    of guides at 1280x720. Nova runs close to its 6 GB card's budget, so turn `alias_share` on first.
+- **DLSS INT8 Accelerator** (`dlss.rs` `load_dlss_int8`): opt-in `LARP_DLSS_INT8=<mode>` (`auto-precision`,
+  `auto-performance`, `m-int8`, `m-perf`, `l-int8`, `l-perf`; `off` by default) loads the third-party
+  sdli1995/dlssg_for_sm86 package (`dlssg_sm86.dll`) before NGX, from `LARP_DLSS_INT8_DIR` or
+  `dlss-int8\` beside `larp.exe`, and writes its `dlssg_sm86.ini` (its own frame generation off).
+  It runs DLSS SR/RR networks on INT8 kernels and is made for RTX 20/30 cards. On RTX 40/50
+  (this PC's RTX 4050) DLSS already runs on the card's own kernels, so leave it off unless testing.
+  The package is not part of Nova.
+- New locale keys in all 11 catalogs: `setting.ray_reconstruction.label/about`,
+  `pool.ray_reconstruction` (the guides' memory pool, `hostmem::Pool::RayReconstruction`).
+
 ## Building on another Windows PC
 
 1. Install **Visual Studio 2022 Build Tools** with the "Desktop development with C++" workload

@@ -76,6 +76,17 @@ pub(crate) extern "system" fn add_ref(this: This) -> u32 {
     unsafe { &*this }.refs.fetch_add(1, Ordering::Relaxed) + 1
 }
 
+/// Adds a reference only while at least one remains (an object whose count
+/// reached zero is on its way to being freed and is not taken back).
+///
+/// # Safety
+/// The object must stay allocated throughout the call, even if its count
+/// reaches zero (its table's lock held across its release; VODKA 0.4.0).
+pub(crate) unsafe fn add_ref_alive(this: This) -> bool {
+    // SAFETY: the caller keeps the object allocated for the call.
+    unsafe { &*this }.refs.fetch_update(Ordering::AcqRel, Ordering::Relaxed, |n| (n > 0).then(|| n + 1)).is_ok()
+}
+
 pub(crate) extern "system" fn release(this: This) -> u32 {
     // SAFETY: `this` is one of our objects.
     let refs = &unsafe { &*this }.refs;

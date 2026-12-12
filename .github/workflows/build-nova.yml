@@ -5,7 +5,7 @@ name: Build Nova
 
 on:
   push:
-    branches: [update-2026-12-11, gimzzy-4.7-port, sixteen-ten-output, vodka-0.6.0-port]
+    branches: [update-2026-12-11, gimzzy-4.7-port, sixteen-ten-output, vodka-0.6.0-port, ray-reconstruction]
   workflow_dispatch:
 
 permissions:
@@ -92,6 +92,12 @@ jobs:
         continue-on-error: true
         shell: pwsh
         run: cargo test -p larp-gpu --lib -- poolheap overlap_tests fixed_heap_tests detile_gpu shed_tests decode_and_positions kept_limit manifest
+
+      - name: Test larp-gpu (Ray Reconstruction)
+        if: always()
+        continue-on-error: true
+        shell: pwsh
+        run: 'cargo test -p larp-gpu --lib -- rr:: dlss'
 
       - name: Test larp-hle (changed modules)
         if: always()

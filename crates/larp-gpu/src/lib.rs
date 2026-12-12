@@ -58,6 +58,8 @@ mod shows;
 pub mod tableslots;
 pub mod bvh;
 pub mod dlss;
+/// DLSS Ray Reconstruction in place of Super Resolution, from the title's G-buffer (VODKA 0.6.0).
+pub mod rr;
 pub mod dlssfg;
 /// The programs of the title's depth of field, listed; nothing acts on them yet.
 pub mod dof;
